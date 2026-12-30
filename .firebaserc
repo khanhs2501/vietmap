@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "default": "compact-informatics-dc43l",
+    "production": "compact-informatics-dc43l"
+  }
+}
