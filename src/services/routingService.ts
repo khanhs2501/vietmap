@@ -378,11 +378,19 @@ async function calculateValhallaRoutes(
   points: LatLng[],
   costing: 'motorcycle' | 'auto',
   externalSignal?: AbortSignal,
+  avoidHighways = false,
 ): Promise<RouteOption[]> {
   const { signal, cleanup } = linkTimeout(11000, externalSignal);
   try {
     const payload = {
-      locations: points.map((p) => ({ lat: p.lat, lon: p.lng })),
+      // minimum_reachability + radius stop pins from snapping onto isolated / unreachable
+      // road fragments (private yards, disconnected alleys) in dense residential areas.
+      locations: points.map((p) => ({
+        lat: p.lat,
+        lon: p.lng,
+        radius: 60,
+        minimum_reachability: 200,
+      })),
       costing,
       costing_options:
         costing === 'motorcycle'
@@ -390,11 +398,26 @@ async function calculateValhallaRoutes(
               motorcycle: {
                 use_highways: 0.05,
                 use_trails: 0.0,
+                use_tracks: 0.0,
+                service_penalty: 30,
+                private_access_penalty: 1000,
+                destination_only_penalty: 300,
+                gate_penalty: 300,
+                maneuver_penalty: 6,
               },
             }
           : {
               auto: {
-                use_highways: 0.0,
+                use_highways: avoidHighways ? 0.0 : 0.6,
+                use_tracks: 0.0,
+                use_living_streets: 0.0,
+                // Narrow service alleys (hẻm) are heavily penalised for cars.
+                service_penalty: 120,
+                service_factor: 2.5,
+                private_access_penalty: 1000,
+                destination_only_penalty: 400,
+                gate_penalty: 400,
+                maneuver_penalty: 8,
               },
             },
       alternates: points.length === 2 ? 2 : 0,
@@ -418,7 +441,7 @@ async function calculateValhallaRoutes(
       throw new RoutingError(
         'RATE_LIMITED',
         costing === 'auto'
-          ? 'Máy chủ chỉ đường tránh cao tốc đang quá tải.'
+          ? 'Máy chủ chỉ đường ô tô đang quá tải.'
           : 'Máy chủ chỉ đường xe máy đang quá tải.',
       );
     }
@@ -426,7 +449,7 @@ async function calculateValhallaRoutes(
       throw new RoutingError(
         'NO_ROUTE',
         costing === 'auto'
-          ? 'Không tìm thấy đường ô tô phù hợp tránh cao tốc giữa các điểm đã chọn.'
+          ? 'Không tìm thấy đường ô tô phù hợp giữa các điểm đã chọn.'
           : 'Không tìm thấy đường đi phù hợp cho xe máy giữa các điểm đã chọn.',
       );
     }
@@ -434,7 +457,7 @@ async function calculateValhallaRoutes(
       throw new RoutingError(
         'NETWORK',
         costing === 'auto'
-          ? 'Không thể kết nối máy chủ chỉ đường tránh cao tốc.'
+          ? 'Không thể kết nối máy chủ chỉ đường ô tô.'
           : 'Không thể kết nối máy chủ chỉ đường xe máy.',
       );
     }
@@ -444,13 +467,17 @@ async function calculateValhallaRoutes(
       throw new RoutingError(
         'NO_ROUTE',
         costing === 'auto'
-          ? 'Không tìm thấy lộ trình ô tô tránh cao tốc khả dụng.'
+          ? 'Không tìm thấy lộ trình ô tô khả dụng.'
           : 'Không tìm thấy lộ trình xe máy khả dụng.',
       );
     }
 
     const fallbackLabel =
-      costing === 'auto' ? 'Tuyến ô tô tránh cao tốc' : 'Tuyến đường xe máy';
+      costing === 'auto'
+        ? avoidHighways
+          ? 'Tuyến ô tô tránh cao tốc'
+          : 'Tuyến ô tô'
+        : 'Tuyến đường xe máy';
     const routes: RouteOption[] = [
       {
         ...parseValhallaTrip(data.trip, 0),
@@ -557,9 +584,14 @@ export async function calculateRoutes(
     throw new RoutingError('INVALID_POINTS', 'Cần ít nhất điểm đi và điểm đến để tính lộ trình.');
   }
 
-  if (mode === 'driving' && options?.avoidHighways) {
+  if (mode === 'driving') {
     try {
-      return await calculateValhallaRoutes(points, 'auto', externalSignal);
+      return await calculateValhallaRoutes(
+        points,
+        'auto',
+        externalSignal,
+        Boolean(options?.avoidHighways),
+      );
     } catch (err) {
       if (externalSignal?.aborted) {
         throw new RoutingError('ABORTED', 'Đã hủy tính lộ trình.');
