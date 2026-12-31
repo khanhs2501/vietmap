@@ -597,9 +597,7 @@ function MapView3D({
     });
 
     map.on('dragstart', () => {
-      if (callbacksRef.current.navigationMode !== 'off') {
-        callbacksRef.current.onUserManualPan();
-      }
+      callbacksRef.current.onUserManualPan();
     });
 
     map.on('click', (e) => {

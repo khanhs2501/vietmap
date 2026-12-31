@@ -306,9 +306,7 @@ function MapController({
       emitMapMove(true);
     },
     dragstart: () => {
-      if (navigationMode !== 'off') {
-        onUserManualPan();
-      }
+      onUserManualPan();
     },
     contextmenu: (e) => {
       e.originalEvent.preventDefault();

@@ -244,7 +244,8 @@ export default function App() {
     locate,
   } = useGeolocation();
 
-  const liveTrackingEnabled = navigationMode === 'gps' || showSpeedHud;
+  const [followMe, setFollowMe] = useState(false);
+  const liveTrackingEnabled = navigationMode === 'gps' || showSpeedHud || followMe;
   const { fix: gpsLiveFix, error: liveTrackingError } = useLiveTracking(liveTrackingEnabled);
   const { heading: deviceHeading, requestCompassPermission } = useDeviceHeading(
     navigationMode === 'gps' || showSpeedHud || (followHeading && userLocation !== null),
@@ -273,6 +274,12 @@ export default function App() {
   const activeRoute = routes[selectedRouteIndex] ?? null;
   const activeLiveFix: LiveGpsFix | null =
     navigationMode === 'simulate' ? simulatedFix : gpsLiveFix;
+  // While live tracking is on, the blue dot follows the real GPS stream instead of the one-shot fix.
+  const displayUserLocation: LatLng | null =
+    liveTrackingEnabled && gpsLiveFix
+      ? { lat: gpsLiveFix.lat, lng: gpsLiveFix.lng }
+      : userLocation;
+  const lastFollowRef = useRef<{ lat: number; lng: number; at: number } | null>(null);
 
   // Auto-locate silently once if browser already granted GPS permission
   useEffect(() => {
@@ -1013,6 +1020,9 @@ export default function App() {
       const pos = await locate();
       setLocationPromptDismissed(true);
       triggerFlyTo(pos.lat, pos.lng, 16);
+      lastFollowRef.current = null;
+      setFollowMe(true);
+      setAutoFollow(true);
       addToast('success', 'Đã định vị vị trí hiện tại của bạn.');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Không thể truy cập vị trí GPS của bạn.';
@@ -1277,6 +1287,19 @@ export default function App() {
   const handleCloseSpeedHud = useCallback(() => setShowSpeedHud(false), []);
   const handleToggleSpeedHud = useCallback(() => setShowSpeedHud((v) => !v), []);
   const [panNonce, setPanNonce] = useState(0);
+
+  // Free-roam follow: keep the map centered on the moving GPS dot (outside navigation).
+  useEffect(() => {
+    if (!followMe || isNavigating || !autoFollow || !gpsLiveFix) return;
+    const last = lastFollowRef.current;
+    const now = Date.now();
+    if (last) {
+      const moved = haversineDistance(last, gpsLiveFix);
+      if (now - last.at < 1200 || moved < 3) return;
+    }
+    lastFollowRef.current = { lat: gpsLiveFix.lat, lng: gpsLiveFix.lng, at: now };
+    setFlyTarget({ lat: gpsLiveFix.lat, lng: gpsLiveFix.lng, zoom: mapZoom, ts: now });
+  }, [followMe, isNavigating, autoFollow, gpsLiveFix, mapZoom]);
   const handleUserManualPan = useCallback(() => {
     setAutoFollow(false);
     setPanNonce((n) => n + 1);
@@ -1284,10 +1307,13 @@ export default function App() {
 
   // After the user browses away from the vehicle, jump back after ~30s of inactivity.
   useEffect(() => {
-    if (!isNavigating || autoFollow) return;
-    const timer = window.setTimeout(() => setAutoFollow(true), 30_000);
+    if (!(isNavigating || followMe) || autoFollow) return;
+    const timer = window.setTimeout(() => {
+      lastFollowRef.current = null;
+      setAutoFollow(true);
+    }, 30_000);
     return () => window.clearTimeout(timer);
-  }, [isNavigating, autoFollow, panNonce]);
+  }, [isNavigating, followMe, autoFollow, panNonce]);
   const handleCancelMapPick = useCallback(() => setMapPickTarget(null), []);
   const handleToggleAvoidHighways = useCallback(() => setAvoidHighways((v) => !v), []);
   const handleSelectTollBooth = useCallback(
@@ -1486,7 +1512,7 @@ export default function App() {
       routes={routes}
       selectedRouteIndex={selectedRouteIndex}
       activeStep={activeStep}
-      userLocation={userLocation}
+      userLocation={displayUserLocation}
       userAccuracy={userAccuracy}
       liveFix={activeLiveFix}
       navigationMode={navigationMode}
@@ -1536,7 +1562,7 @@ export default function App() {
             routes={routes}
             selectedRouteIndex={selectedRouteIndex}
             activeStep={activeStep}
-            userLocation={userLocation}
+            userLocation={displayUserLocation}
             userAccuracy={userAccuracy}
             liveFix={activeLiveFix}
             deviceHeading={deviceHeading}
