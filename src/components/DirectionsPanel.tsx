@@ -12,6 +12,7 @@ import {
   ChevronUp,
   Clock,
   Crosshair,
+  Download,
   Footprints,
   GripVertical,
   Loader2,
@@ -28,6 +29,9 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import type {
+  CommunityReport,
+  CorridorPoi,
+  CorridorPoiCategory,
   LatLng,
   MapBounds,
   MapPickTarget,
@@ -36,15 +40,18 @@ import type {
   RouteStep,
   RouteTollBooth,
   TravelMode,
+  VehicleTollGroup,
   Waypoint,
 } from '../types/map';
 import { useDebounce } from '../hooks/useDebounce';
 import {
+  CORRIDOR_POI_CATEGORIES,
   GeocodingError,
   searchPlaces,
   stripVietnameseDiacritics,
 } from '../services/geocodingService';
-import { formatVnd } from '../services/tollService';
+import { formatVnd, VEHICLE_TOLL_GROUPS } from '../services/tollService';
+import { estimateTrafficAdjustedEta } from '../utils/trafficEta';
 import {
   formatDistance,
   formatDuration,
@@ -81,6 +88,18 @@ interface DirectionsPanelProps {
   travelMode: TravelMode;
   avoidHighways: boolean;
   tollBooths?: RouteTollBooth[];
+  vehicleTollGroup?: VehicleTollGroup;
+  onChangeVehicleTollGroup?: (group: VehicleTollGroup) => void;
+  communityReports?: CommunityReport[];
+  corridorCategory?: CorridorPoiCategory | null;
+  corridorPois?: CorridorPoi[];
+  loadingCorridorPois?: boolean;
+  onSearchCorridor?: (category: CorridorPoiCategory | null) => void;
+  onAddCorridorStop?: (place: Place) => void;
+  offlineSaved?: boolean;
+  downloadingOffline?: boolean;
+  offlineProgress?: { done: number; total: number } | null;
+  onDownloadOffline?: () => void;
   routes: RouteOption[];
   selectedRouteIndex: number;
   activeStepId: string | null;
@@ -612,6 +631,18 @@ export default function DirectionsPanel({
   travelMode,
   avoidHighways,
   tollBooths = [],
+  vehicleTollGroup = 1,
+  onChangeVehicleTollGroup,
+  communityReports = [],
+  corridorCategory = null,
+  corridorPois = [],
+  loadingCorridorPois = false,
+  onSearchCorridor,
+  onAddCorridorStop,
+  offlineSaved = false,
+  downloadingOffline = false,
+  offlineProgress = null,
+  onDownloadOffline,
   routes,
   selectedRouteIndex,
   activeStepId,
@@ -652,6 +683,10 @@ export default function DirectionsPanel({
   const resultsRef = useRef<HTMLDivElement>(null);
 
   const activeRoute = routes[selectedRouteIndex] ?? null;
+  const trafficEta = useMemo(
+    () => (activeRoute ? estimateTrafficAdjustedEta(activeRoute, travelMode, communityReports) : null),
+    [activeRoute, travelMode, communityReports],
+  );
   const hasResultsOrError = Boolean(activeRoute) || Boolean(routeError);
 
   useEffect(() => {
@@ -904,10 +939,35 @@ export default function DirectionsPanel({
               type="button"
               aria-pressed={routeSaved}
               onClick={onToggleSavedRoute}
-              className="inline-flex items-center gap-1 py-2.5 text-xs font-semibold text-blue-600 dark:text-blue-300"
+              className="inline-flex items-center gap-1 py-2.5 text-xs font-semibold text-blue-600 dark:text-blue-300 cursor-pointer"
             >
               <Bookmark size={14} fill={routeSaved ? 'currentColor' : 'none'} />
               {routeSaved ? 'Đã lưu' : 'Lưu tuyến'}
+            </button>
+          )}
+
+          {activeRoute && onDownloadOffline && (
+            <button
+              type="button"
+              disabled={downloadingOffline}
+              onClick={onDownloadOffline}
+              className={`inline-flex items-center gap-1 py-2.5 text-xs font-semibold cursor-pointer disabled:opacity-60 ${
+                offlineSaved
+                  ? 'text-emerald-600 dark:text-emerald-300'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-blue-600'
+              }`}
+              title="Tải sẵn tuyến và bản đồ dọc hành lang để dùng khi mất sóng"
+            >
+              {downloadingOffline ? (
+                <Loader2 size={13} className="animate-spin" />
+              ) : (
+                <Download size={13} />
+              )}
+              {downloadingOffline && offlineProgress
+                ? `${offlineProgress.done}/${offlineProgress.total}`
+                : offlineSaved
+                  ? 'Đã tải offline'
+                  : 'Tải offline'}
             </button>
           )}
 
@@ -1023,9 +1083,24 @@ export default function DirectionsPanel({
               <p className={`text-xs mt-0.5 truncate ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
                 Qua {activeRoute.summary}
               </p>
-              <p className="mt-1 text-xs opacity-75">
-                Giờ đến dự kiến chưa tính thời gian kẹt xe.
-              </p>
+              {trafficEta && (trafficEta.isRushHour || trafficEta.corridorIncidents.length > 0) ? (
+                <p
+                  className={`mt-1.5 text-[11px] font-semibold rounded-lg px-2.5 py-1.5 ${
+                    isDark ? 'bg-amber-500/15 text-amber-200' : 'bg-amber-50 text-amber-900 border border-amber-200/80'
+                  }`}
+                >
+                  Ước tính thực tế: {formatDuration(trafficEta.minSeconds)} –{' '}
+                  {formatDuration(trafficEta.maxSeconds)}
+                  {trafficEta.rushLabel ? ` (${trafficEta.rushLabel})` : ''}
+                  {trafficEta.corridorIncidents.length > 0
+                    ? ` · ${trafficEta.corridorIncidents.length} báo cáo sự cố dọc tuyến`
+                    : ''}
+                </p>
+              ) : (
+                <p className="mt-1 text-xs opacity-75">
+                  Giờ đến dự kiến chưa tính thời gian kẹt xe (ngoài giờ cao điểm).
+                </p>
+              )}
 
               {travelMode === 'driving' && activeRoute.provider === 'OSRM' && (
                 <div
@@ -1094,7 +1169,7 @@ export default function DirectionsPanel({
                     <div className="flex items-center gap-1.5 min-w-0">
                       <Ticket className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
                       <span className="text-[11px] font-bold truncate">
-                        Phí cao tốc dự kiến (Xe &lt;12 chỗ)
+                        Phí dự kiến (Nhóm {vehicleTollGroup})
                       </span>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
@@ -1124,6 +1199,32 @@ export default function DirectionsPanel({
                       )}
                     </div>
                   </div>
+                  {onChangeVehicleTollGroup && (
+                    <div
+                      className={`flex items-center gap-1 px-2.5 py-1.5 overflow-x-auto no-scrollbar border-b ${
+                        isDark ? 'border-amber-500/15' : 'border-amber-200/60'
+                      }`}
+                    >
+                      {VEHICLE_TOLL_GROUPS.map((item) => (
+                        <button
+                          key={item.group}
+                          type="button"
+                          title={item.description}
+                          aria-pressed={vehicleTollGroup === item.group}
+                          onClick={() => onChangeVehicleTollGroup(item.group)}
+                          className={`px-2 py-1 rounded-lg text-[10px] font-bold shrink-0 cursor-pointer transition-colors ${
+                            vehicleTollGroup === item.group
+                              ? 'bg-amber-600 text-white'
+                              : isDark
+                                ? 'bg-amber-900/40 text-amber-200 hover:bg-amber-900/70'
+                                : 'bg-white/80 text-amber-900 hover:bg-white'
+                          }`}
+                        >
+                          {item.shortLabel}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                   <div className={`divide-y ${isDark ? 'divide-amber-500/15' : 'divide-amber-200/60'}`}>
                     {tollBooths.map((booth) => {
                       const isEntry = booth.boothRole === 'entry';
@@ -1179,8 +1280,81 @@ export default function DirectionsPanel({
                         : 'border-amber-200/70 text-amber-800/75'
                     }`}
                   >
-                    Biểu giá tham khảo VEC/VIDIFI/BOT nhóm 1 (xe dưới 12 chỗ).
+                    Biểu giá tham khảo VEC/VIDIFI/BOT ·{' '}
+                    {VEHICLE_TOLL_GROUPS.find((g) => g.group === vehicleTollGroup)?.description}.
                   </p>
+                </div>
+              )}
+
+              {/* Search Along Route quick chips */}
+              {onSearchCorridor && (
+                <div className="mt-2.5">
+                  <div className="flex items-center justify-between mb-1">
+                    <span className={`text-[10.5px] font-bold uppercase tracking-wide ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                      Dọc tuyến
+                    </span>
+                    {corridorCategory && (
+                      <button
+                        type="button"
+                        onClick={() => onSearchCorridor(null)}
+                        className="text-[10px] font-semibold text-blue-600 dark:text-blue-300 cursor-pointer"
+                      >
+                        Ẩn kết quả
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
+                    {CORRIDOR_POI_CATEGORIES.map((cat) => {
+                      const active = corridorCategory === cat.id;
+                      return (
+                        <button
+                          key={cat.id}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => onSearchCorridor(active ? null : cat.id)}
+                          className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-[11px] font-semibold border shrink-0 cursor-pointer transition-colors ${
+                            active
+                              ? 'bg-blue-600 border-blue-600 text-white'
+                              : isDark
+                                ? 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'
+                                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                          }`}
+                        >
+                          {active && loadingCorridorPois && <Loader2 className="w-3 h-3 animate-spin" />}
+                          {cat.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {corridorCategory && !loadingCorridorPois && corridorPois.length > 0 && (
+                    <div
+                      className={`mt-1.5 max-h-40 overflow-y-auto map-scroll rounded-xl border divide-y ${
+                        isDark
+                          ? 'border-slate-700/80 divide-slate-800 bg-slate-900/70'
+                          : 'border-slate-200 divide-slate-100 bg-white'
+                      }`}
+                    >
+                      {corridorPois.slice(0, 8).map((poi) => (
+                        <div key={poi.id} className="flex items-center justify-between gap-2 px-2.5 py-2">
+                          <div className="min-w-0 flex-1">
+                            <p className="text-[11px] font-semibold truncate">{poi.name}</p>
+                            <p className={`text-[10px] truncate ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                              Cách đầu tuyến {formatDistance(poi.alongRouteMeters)} · lệch {poi.detourMeters} m
+                            </p>
+                          </div>
+                          {onAddCorridorStop && (
+                            <button
+                              type="button"
+                              onClick={() => onAddCorridorStop(poi)}
+                              className="px-2 py-1 rounded-lg bg-blue-600/15 text-blue-700 dark:text-blue-300 text-[10px] font-bold shrink-0 cursor-pointer hover:bg-blue-600/25"
+                            >
+                              + Điểm dừng
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
 

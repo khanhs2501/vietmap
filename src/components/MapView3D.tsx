@@ -2,6 +2,7 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import {
+  AlertTriangle,
   Compass,
   Crosshair,
   Gauge,
@@ -14,7 +15,11 @@ import {
 } from 'lucide-react';
 import type {
   CameraPerspective,
+  CommunityReport,
   ContextMenuState,
+  CorridorPoi,
+  FitBoundsTarget,
+  FlyTarget,
   LatLng,
   LiveGpsFix,
   MapBounds,
@@ -30,7 +35,6 @@ import type {
   TravelMode,
   Waypoint,
 } from '../types/map';
-import type { FitBoundsTarget, FlyTarget } from './MapView';
 import {
   buildGlobeSky,
   buildMapLibreStyle,
@@ -53,6 +57,7 @@ import {
   formatDuration,
   getWaypointLabel,
 } from '../utils/formatters';
+import { COMMUNITY_REPORT_LABELS } from '../services/communityService';
 import { formatVnd } from '../services/tollService';
 import { ManeuverGlyph } from './ManeuverGlyph';
 
@@ -84,6 +89,12 @@ interface MapView3DProps {
   autoFollow: boolean;
   speedSigns: SpeedSign[];
   tollBooths?: RouteTollBooth[];
+  communityReports?: CommunityReport[];
+  showCommunityReports?: boolean;
+  corridorPois?: CorridorPoi[];
+  tomtomApiKey?: string;
+  showTrafficOverlay?: boolean;
+  currentUserUid?: string | null;
   measurePoints: LatLng[];
   locatingGps: boolean;
   flyTarget: FlyTarget | null;
@@ -102,6 +113,11 @@ interface MapView3DProps {
   onUserManualPan: () => void;
   onRecenter: () => void;
   onCancelMapPick: () => void;
+  onConfirmReport?: (report: CommunityReport) => void;
+  onResolveReport?: (report: CommunityReport) => void;
+  onDeleteReport?: (reportId: string) => void;
+  onAddCorridorStop?: (place: Place) => void;
+  onOpenReportModal?: () => void;
 }
 
 const EMPTY_FC: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] };
@@ -336,6 +352,12 @@ function MapView3D({
   autoFollow,
   speedSigns,
   tollBooths = [],
+  communityReports = [],
+  showCommunityReports = true,
+  corridorPois = [],
+  tomtomApiKey = '',
+  showTrafficOverlay = false,
+  currentUserUid = null,
   measurePoints,
   locatingGps,
   flyTarget,
@@ -355,6 +377,11 @@ function MapView3D({
   onRecenter,
   onCancelMapPick,
   onUseBasicMap,
+  onConfirmReport,
+  onResolveReport,
+  onDeleteReport,
+  onAddCorridorStop,
+  onOpenReportModal,
 }: MapView3DProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
@@ -371,6 +398,8 @@ function MapView3D({
   const staticMarkersRef = useRef<maplibregl.Marker[]>([]);
   const signMarkersMapRef = useRef<Map<string, maplibregl.Marker>>(new Map());
   const tollMarkersMapRef = useRef<Map<string, maplibregl.Marker>>(new Map());
+  const reportMarkersMapRef = useRef<Map<string, maplibregl.Marker>>(new Map());
+  const corridorMarkersMapRef = useRef<Map<string, maplibregl.Marker>>(new Map());
   const vehicleMarkerRef = useRef<maplibregl.Marker | null>(null);
   const vehicleMarkerKindRef = useRef<'puck' | 'dot' | null>(null);
   const vehicleMarkerModeRef = useRef<TravelMode>(travelMode);
@@ -692,6 +721,10 @@ function MapView3D({
       signMarkersMapRef.current.clear();
       tollMarkersMapRef.current.forEach((m) => m.remove());
       tollMarkersMapRef.current.clear();
+      reportMarkersMapRef.current.forEach((m) => m.remove());
+      reportMarkersMapRef.current.clear();
+      corridorMarkersMapRef.current.forEach((m) => m.remove());
+      corridorMarkersMapRef.current.clear();
       vehicleMarkerRef.current?.remove();
       vehicleMarkerRef.current = null;
       vehicleMarkerKindRef.current = null;
@@ -1353,6 +1386,227 @@ function MapView3D({
     }
   }, [tollBooths]);
 
+  // Optional TomTom real-time traffic flow raster overlay (only when user provides API key)
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const srcId = 'tomtom-traffic-src';
+    const layerId = 'tomtom-traffic-layer';
+    const cleanKey = tomtomApiKey.trim();
+
+    if (map.getLayer(layerId)) map.removeLayer(layerId);
+    if (map.getSource(srcId)) map.removeSource(srcId);
+
+    if (!showTrafficOverlay || !cleanKey) return;
+
+    try {
+      map.addSource(srcId, {
+        type: 'raster',
+        tiles: [
+          `https://api.tomtom.com/traffic/map/4/tile/flow/relative0/{z}/{x}/{y}.png?key=${encodeURIComponent(cleanKey)}`,
+        ],
+        tileSize: 256,
+        maxzoom: 22,
+      });
+      map.addLayer(
+        {
+          id: layerId,
+          type: 'raster',
+          source: srcId,
+          paint: { 'raster-opacity': 0.78 },
+        },
+        map.getLayer('alt-routes-layer') ? 'alt-routes-layer' : undefined,
+      );
+    } catch {
+      // Ignore transient style reload races
+    }
+  }, [styleLoadedVersion, showTrafficOverlay, tomtomApiKey]);
+
+  // Diff-reconciled Community Road Report marker pool
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const pool = reportMarkersMapRef.current;
+
+    if (!showCommunityReports || communityReports.length === 0) {
+      pool.forEach((m) => m.remove());
+      pool.clear();
+      return;
+    }
+
+    const badgeColors: Record<CommunityReport['kind'], { bg: string; label: string }> = {
+      camera: { bg: '#7c3aed', label: 'CAM' },
+      traffic_jam: { bg: '#ea580c', label: 'KẸT' },
+      flood: { bg: '#0284c7', label: 'NGẬP' },
+      roadwork: { bg: '#d97706', label: 'SỬA' },
+      accident: { bg: '#dc2626', label: 'TN' },
+    };
+
+    const activeKeys = new Set<string>();
+    for (const report of communityReports) {
+      const isOwner = Boolean(currentUserUid && report.authorUid === currentUserUid);
+      const confirmed = Boolean(currentUserUid && report.confirmedBy.includes(currentUserUid));
+      const resolved = Boolean(currentUserUid && report.resolvedBy.includes(currentUserUid));
+      const key = `${report.id}|${report.confirmCount}|${report.resolveCount}|${currentUserUid ?? ''}`;
+      activeKeys.add(key);
+
+      if (!pool.has(key)) {
+        const cfg = badgeColors[report.kind] ?? badgeColors.traffic_jam;
+        const el = document.createElement('button');
+        el.type = 'button';
+        el.style.cssText = `background:${cfg.bg};color:#fff;font-size:9px;font-weight:800;padding:2px 6px;border-radius:999px;border:2px solid #fff;box-shadow:0 3px 8px rgba(15,23,42,.35);cursor:pointer;white-space:nowrap;`;
+        el.textContent = cfg.label;
+        el.title = COMMUNITY_REPORT_LABELS[report.kind] ?? 'Báo cáo sự cố';
+
+        const popupNode = document.createElement('div');
+        popupNode.style.cssText = 'max-width:220px;font-size:12px;color:#0f172a;';
+        const title = document.createElement('p');
+        title.style.cssText = 'font-weight:700;margin:0 0 3px;';
+        title.textContent = `${COMMUNITY_REPORT_LABELS[report.kind] ?? 'Sự cố'}${
+          report.kind === 'camera' && report.speedLimit > 0 ? ` (${report.speedLimit} km/h)` : ''
+        }`;
+        popupNode.appendChild(title);
+
+        if (report.note) {
+          const noteEl = document.createElement('p');
+          noteEl.style.cssText = 'font-size:11px;color:#475569;margin:0 0 3px;';
+          noteEl.textContent = report.note;
+          popupNode.appendChild(noteEl);
+        }
+
+        const meta = document.createElement('p');
+        meta.style.cssText = 'font-size:10px;color:#64748b;margin:0 0 6px;';
+        meta.textContent = `Báo bởi ${report.authorName} · ${report.confirmCount} xác nhận`;
+        popupNode.appendChild(meta);
+
+        const actions = document.createElement('div');
+        actions.style.cssText = 'display:flex;gap:4px;';
+        if (!isOwner && onConfirmReport) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.textContent = `Còn (${report.confirmCount})`;
+          btn.style.cssText = `flex:1;padding:4px 6px;border-radius:8px;font-size:10px;font-weight:700;border:none;cursor:pointer;${
+            confirmed ? 'background:#059669;color:#fff;' : 'background:#d1fae5;color:#065f46;'
+          }`;
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            onConfirmReport(report);
+          });
+          actions.appendChild(btn);
+        }
+        if (!isOwner && onResolveReport) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.textContent = `Đã hết (${report.resolveCount})`;
+          btn.style.cssText = `flex:1;padding:4px 6px;border-radius:8px;font-size:10px;font-weight:700;border:none;cursor:pointer;${
+            resolved ? 'background:#334155;color:#fff;' : 'background:#e2e8f0;color:#1e293b;'
+          }`;
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            onResolveReport(report);
+          });
+          actions.appendChild(btn);
+        }
+        if (isOwner && onDeleteReport) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.textContent = 'Xóa báo cáo';
+          btn.style.cssText =
+            'flex:1;padding:4px 6px;border-radius:8px;font-size:10px;font-weight:700;border:none;cursor:pointer;background:#ffe4e6;color:#be123c;';
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            onDeleteReport(report.id);
+          });
+          actions.appendChild(btn);
+        }
+        popupNode.appendChild(actions);
+
+        const marker = new maplibregl.Marker({ element: el })
+          .setLngLat([report.lng, report.lat])
+          .setPopup(new maplibregl.Popup({ offset: 14 }).setDOMContent(popupNode))
+          .addTo(map);
+        pool.set(key, marker);
+      }
+    }
+
+    for (const [key, marker] of pool) {
+      if (!activeKeys.has(key)) {
+        marker.remove();
+        pool.delete(key);
+      }
+    }
+  }, [
+    showCommunityReports,
+    communityReports,
+    currentUserUid,
+    onConfirmReport,
+    onResolveReport,
+    onDeleteReport,
+  ]);
+
+  // Diff-reconciled Corridor POI marker pool
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const pool = corridorMarkersMapRef.current;
+
+    if (corridorPois.length === 0) {
+      pool.forEach((m) => m.remove());
+      pool.clear();
+      return;
+    }
+
+    const activeKeys = new Set<string>();
+    for (const poi of corridorPois) {
+      activeKeys.add(poi.id);
+      if (!pool.has(poi.id)) {
+        const el = document.createElement('button');
+        el.type = 'button';
+        el.textContent = '+';
+        el.style.cssText =
+          'width:22px;height:22px;border-radius:999px;background:#0f766e;color:#fff;font-size:12px;font-weight:800;display:flex;align-items:center;justify-content:center;border:2px solid #fff;box-shadow:0 3px 8px rgba(15,23,42,.3);cursor:pointer;';
+        el.title = poi.name;
+
+        const popupNode = document.createElement('div');
+        popupNode.style.cssText = 'max-width:210px;font-size:12px;color:#0f172a;';
+        const title = document.createElement('p');
+        title.style.cssText = 'font-weight:700;margin:0 0 2px;';
+        title.textContent = poi.name;
+        const sub = document.createElement('p');
+        sub.style.cssText = 'font-size:11px;color:#64748b;margin:0 0 6px;';
+        sub.textContent = `Cách đầu tuyến ${formatDistance(poi.alongRouteMeters)} · lệch ${poi.detourMeters} m`;
+        popupNode.appendChild(title);
+        popupNode.appendChild(sub);
+
+        if (onAddCorridorStop) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.textContent = '+ Thêm điểm dừng';
+          btn.style.cssText =
+            'width:100%;padding:6px;border-radius:8px;background:#2563eb;color:#fff;font-weight:700;font-size:11px;border:none;cursor:pointer;';
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            onAddCorridorStop(poi);
+          });
+          popupNode.appendChild(btn);
+        }
+
+        const marker = new maplibregl.Marker({ element: el })
+          .setLngLat([poi.lng, poi.lat])
+          .setPopup(new maplibregl.Popup({ offset: 14 }).setDOMContent(popupNode))
+          .addTo(map);
+        pool.set(poi.id, marker);
+      }
+    }
+
+    for (const [key, marker] of pool) {
+      if (!activeKeys.has(key)) {
+        marker.remove();
+        pool.delete(key);
+      }
+    }
+  }, [corridorPois, onAddCorridorStop]);
+
   const showArOverlay = perspective === '3d-first' && (isNavigating || activeRoute !== null);
   const arStep = isNavigating
     ? currentNavStep
@@ -1493,6 +1747,23 @@ function MapView3D({
             }`}
           />
         </button>
+
+        {!isNavigating && onOpenReportModal && (
+          <button
+            id="report-incident-btn"
+            type="button"
+            onClick={onOpenReportModal}
+            className={`w-10 h-10 rounded-xl shadow-lg border ${controlSurfaceBlur} flex items-center justify-center transition-colors cursor-pointer ${
+              isDark
+                ? 'bg-slate-900/95 border-purple-500/50 text-purple-300 hover:bg-slate-800'
+                : 'bg-white/95 border-purple-200 text-purple-700 hover:bg-purple-50'
+            }`}
+            title="Báo cáo sự cố / camera phạt nguội"
+            aria-label="Báo cáo sự cố hoặc camera"
+          >
+            <AlertTriangle className="w-5 h-5" />
+          </button>
+        )}
 
         {!isNavigating && (
           <button

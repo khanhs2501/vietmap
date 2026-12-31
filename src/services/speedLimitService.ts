@@ -248,17 +248,39 @@ export async function lookupRoadSpeedLimit(
 
   const { signal, cleanup } = linkTimeout(4000, externalSignal);
   try {
-    const res = await fetch('https://valhalla1.openstreetmap.de/locate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({
-        locations: [{ lat: pos.lat, lon: pos.lng }],
-        costing: travelMode === 'motorcycle' ? 'motorcycle' : 'auto',
-        verbose: true,
-      }),
-      signal,
+    const canProxy = typeof window !== 'undefined' && /^https?:$/.test(window.location.protocol);
+    const locateUrls = canProxy
+      ? ['/api/valhalla/locate', 'https://valhalla1.openstreetmap.de/locate']
+      : ['https://valhalla1.openstreetmap.de/locate'];
+    const payload = JSON.stringify({
+      locations: [{ lat: pos.lat, lon: pos.lng }],
+      costing: travelMode === 'motorcycle' ? 'motorcycle' : 'auto',
+      verbose: true,
     });
-    if (!res.ok) return null;
+    let res: Response | null = null;
+    for (const url of locateUrls) {
+      try {
+        const attempt = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: payload,
+          signal,
+        });
+        if (attempt.ok) {
+          res = attempt;
+          break;
+        }
+        if (url === '/api/valhalla/locate' && (attempt.status === 404 || attempt.status >= 500)) {
+          continue;
+        }
+        return null;
+      } catch {
+        if (signal.aborted) return null;
+        if (url === '/api/valhalla/locate') continue;
+        return null;
+      }
+    }
+    if (!res) return null;
 
     const data = (await res.json()) as ValhallaLocateItem[];
     const edge = data[0]?.edges?.[0];

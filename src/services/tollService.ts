@@ -1,6 +1,19 @@
-import type { LatLng, RouteOption, RouteTollBooth } from '../types/map';
+import type { LatLng, RouteOption, RouteTollBooth, VehicleTollGroup } from '../types/map';
 import { haversineDistance } from '../utils/formatters';
 import { queryOverpass } from './overpassClient';
+
+export const VEHICLE_TOLL_GROUPS: Array<{
+  group: VehicleTollGroup;
+  shortLabel: string;
+  description: string;
+  multiplier: number;
+}> = [
+  { group: 1, shortLabel: 'Nhóm 1', description: 'Xe dưới 12 chỗ, tải < 2 tấn', multiplier: 1.0 },
+  { group: 2, shortLabel: 'Nhóm 2', description: 'Xe 12–30 chỗ, tải 2–4 tấn', multiplier: 1.4 },
+  { group: 3, shortLabel: 'Nhóm 3', description: 'Xe ≥ 31 chỗ, tải 4–10 tấn', multiplier: 1.9 },
+  { group: 4, shortLabel: 'Nhóm 4', description: 'Xe tải 10–18 tấn, cont 20ft', multiplier: 2.5 },
+  { group: 5, shortLabel: 'Nhóm 5', description: 'Xe tải ≥ 18 tấn, cont 40ft', multiplier: 3.5 },
+];
 
 interface ExpresswayTariff {
   id: string;
@@ -54,6 +67,24 @@ const VIETNAM_EXPRESSWAY_TARIFFS: Record<string, ExpresswayTariff> = {
     name: 'Cao tốc Pháp Vân – Cầu Giẽ – Ninh Bình (CT.01)',
     kind: 'closed',
     vndPerKm: 1500,
+  },
+  ct01_ms_ql45_ns_dc: {
+    id: 'ct01_ms_ql45_ns_dc',
+    name: 'Cao tốc Mai Sơn – QL45 – Nghi Sơn – Diễn Châu (CT.01)',
+    kind: 'closed',
+    vndPerKm: 1300,
+  },
+  ct01_cl_vh_pt_dg: {
+    id: 'ct01_cl_vh_pt_dg',
+    name: 'Cao tốc Cam Lâm – Vĩnh Hảo – Phan Thiết – Dầu Giây (CT.01)',
+    kind: 'closed',
+    vndPerKm: 1300,
+  },
+  ct01_mt_ct: {
+    id: 'ct01_mt_ct',
+    name: 'Cao tốc Mỹ Thuận – Cần Thơ (CT.01)',
+    kind: 'closed',
+    vndPerKm: 1700,
   },
   ct05_nb_lc: {
     id: 'ct05_nb_lc',
@@ -109,6 +140,36 @@ const VIETNAM_EXPRESSWAY_TARIFFS: Record<string, ExpresswayTariff> = {
     kind: 'open',
     flatFeeVnd: 35000,
   },
+  bot_ql5: {
+    id: 'bot_ql5',
+    name: 'BOT Quốc lộ 5',
+    kind: 'open',
+    flatFeeVnd: 45000,
+  },
+  bot_hai_van: {
+    id: 'bot_hai_van',
+    name: 'Hầm đường bộ Hải Vân',
+    kind: 'open',
+    flatFeeVnd: 70000,
+  },
+  bot_ben_thuy: {
+    id: 'bot_ben_thuy',
+    name: 'BOT Cầu Bến Thủy',
+    kind: 'open',
+    flatFeeVnd: 40000,
+  },
+  bot_btl_nb: {
+    id: 'bot_btl_nb',
+    name: 'BOT Bắc Thăng Long – Nội Bài',
+    kind: 'open',
+    flatFeeVnd: 10000,
+  },
+  bot_xlhn: {
+    id: 'bot_xlhn',
+    name: 'BOT Xa lộ Hà Nội',
+    kind: 'open',
+    flatFeeVnd: 25000,
+  },
 };
 
 const CURATED_VN_TOLL_PLAZAS: CuratedTollPlaza[] = [
@@ -127,6 +188,19 @@ const CURATED_VN_TOLL_PLAZAS: CuratedTollPlaza[] = [
   { id: 'plaza_vuc_vong', expresswayId: 'ct01_pv_cg_nb', name: 'Trạm thu phí Vực Vòng', lat: 20.6401, lng: 105.9255 },
   { id: 'plaza_liem_tuyen', expresswayId: 'ct01_pv_cg_nb', name: 'Trạm thu phí Liêm Tuyền', lat: 20.5432, lng: 105.9516 },
   { id: 'plaza_cao_bo', expresswayId: 'ct01_pv_cg_nb', name: 'Trạm thu phí Cao Bồ', lat: 20.3037, lng: 106.0124 },
+  // CT.01 Mai Sơn – QL45 – Nghi Sơn – Diễn Châu
+  { id: 'plaza_mai_son', expresswayId: 'ct01_ms_ql45_ns_dc', name: 'Trạm thu phí Mai Sơn', lat: 20.1755, lng: 105.9261 },
+  { id: 'plaza_dong_xuan', expresswayId: 'ct01_ms_ql45_ns_dc', name: 'Trạm thu phí Đông Xuân', lat: 19.8054, lng: 105.7102 },
+  { id: 'plaza_nghi_son', expresswayId: 'ct01_ms_ql45_ns_dc', name: 'Trạm thu phí Nghi Sơn', lat: 19.4426, lng: 105.7418 },
+  { id: 'plaza_dien_cat', expresswayId: 'ct01_ms_ql45_ns_dc', name: 'Trạm thu phí Diễn Cát', lat: 18.9693, lng: 105.5542 },
+  // CT.01 Cam Lâm – Vĩnh Hảo – Phan Thiết – Dầu Giây
+  { id: 'plaza_cam_lam', expresswayId: 'ct01_cl_vh_pt_dg', name: 'Trạm thu phí Cam Lâm', lat: 12.0628, lng: 109.1065 },
+  { id: 'plaza_vinh_hao', expresswayId: 'ct01_cl_vh_pt_dg', name: 'Trạm thu phí Vĩnh Hảo', lat: 11.3186, lng: 108.7654 },
+  { id: 'plaza_phan_thiet', expresswayId: 'ct01_cl_vh_pt_dg', name: 'Trạm thu phí Phan Thiết', lat: 10.9554, lng: 108.0061 },
+  { id: 'plaza_dau_giay_ct', expresswayId: 'ct01_cl_vh_pt_dg', name: 'Trạm thu phí Dầu Giây CT', lat: 10.9348, lng: 107.1869 },
+  // CT.01 Mỹ Thuận – Cần Thơ
+  { id: 'plaza_mt_ct_ql80', expresswayId: 'ct01_mt_ct', name: 'Trạm nút giao QL80', lat: 10.2314, lng: 105.8778 },
+  { id: 'plaza_mt_ct_cha_va', expresswayId: 'ct01_mt_ct', name: 'Trạm thu phí Chà Và', lat: 10.0972, lng: 105.8396 },
   // CT.05 Nội Bài – Lào Cai
   { id: 'plaza_nblc_km6', expresswayId: 'ct05_nb_lc', name: 'Trạm thu phí Km6 Nội Bài – Lào Cai', lat: 21.2256, lng: 105.7745 },
   { id: 'plaza_nblc_ic4', expresswayId: 'ct05_nb_lc', name: 'Trạm thu phí IC4 Tam Đảo', lat: 21.3372, lng: 105.5579 },
@@ -147,6 +221,13 @@ const CURATED_VN_TOLL_PLAZAS: CuratedTollPlaza[] = [
   { id: 'plaza_quang_ngai', expresswayId: 'ct01_dn_qn', name: 'Trạm thu phí Quảng Ngãi', lat: 15.1149, lng: 108.7634 },
   // CT.20 Liên Khương – Prenn
   { id: 'plaza_dinh_an', expresswayId: 'ct20_lk_pr', name: 'Trạm thu phí Định An', lat: 11.7734, lng: 108.4148 },
+  // BOT mở trên quốc lộ / hầm / cầu lớn
+  { id: 'plaza_ql5_van_lam', expresswayId: 'bot_ql5', name: 'Trạm số 1 QL5 Văn Lâm', lat: 20.9589, lng: 106.0384 },
+  { id: 'plaza_ql5_quan_toan', expresswayId: 'bot_ql5', name: 'Trạm số 2 QL5 Quán Toan', lat: 20.8878, lng: 106.6124 },
+  { id: 'plaza_hai_van', expresswayId: 'bot_hai_van', name: 'Trạm Bắc Hải Vân', lat: 16.2152, lng: 108.1082 },
+  { id: 'plaza_ben_thuy_2', expresswayId: 'bot_ben_thuy', name: 'Trạm Bến Thủy 2', lat: 18.6416, lng: 105.6915 },
+  { id: 'plaza_btl_nb', expresswayId: 'bot_btl_nb', name: 'Trạm Bắc Thăng Long – Nội Bài', lat: 21.1856, lng: 105.7892 },
+  { id: 'plaza_xlhn', expresswayId: 'bot_xlhn', name: 'Trạm BOT Xa lộ Hà Nội', lat: 10.8305, lng: 106.7623 },
 ];
 
 const tollCache = new Map<string, OsmTollElement[]>();
@@ -236,9 +317,19 @@ interface MatchedCandidate {
   curated: boolean;
 }
 
+function getTollMultiplier(vehicleGroup: VehicleTollGroup): number {
+  return VEHICLE_TOLL_GROUPS.find((g) => g.group === vehicleGroup)?.multiplier ?? 1.0;
+}
+
+function scaleTollVnd(baseVnd: number, vehicleGroup: VehicleTollGroup): number {
+  const mult = getTollMultiplier(vehicleGroup);
+  return Math.max(10000, Math.round((baseVnd * mult) / 1000) * 1000);
+}
+
 export function analyzeRouteTolls(
   route: RouteOption,
   osmTollElements: OsmTollElement[] = [],
+  vehicleGroup: VehicleTollGroup = 1,
 ): RouteTollBooth[] {
   const coords = route.coordinates;
   if (coords.length < 2) return [];
@@ -354,10 +445,7 @@ export function analyzeRouteTolls(
             1,
             (exit.routeDistanceMeters - entry.routeDistanceMeters) / 1000,
           );
-          const feeVnd = Math.max(
-            10000,
-            Math.round((segKm * tariff.vndPerKm) / 1000) * 1000,
-          );
+          const feeVnd = scaleTollVnd(segKm * tariff.vndPerKm, vehicleGroup);
           results.push({
             id: entry.id,
             name: entry.name,
@@ -380,7 +468,7 @@ export function analyzeRouteTolls(
             coordIndex: exit.coordIndex,
             boothRole: 'exit',
             feeVnd,
-            feeNote: `Thu phí kín ETC (~${Math.round(segKm)} km · Xe <12 chỗ)`,
+            feeNote: `Thu phí kín ETC (~${Math.round(segKm)} km · Nhóm ${vehicleGroup})`,
           });
         } else {
           const single = group[0];
@@ -391,10 +479,7 @@ export function analyzeRouteTolls(
             Math.max(distFromStart, distToEnd),
           );
           const segKm = Math.max(1, estMeters / 1000);
-          const feeVnd = Math.max(
-            10000,
-            Math.round((segKm * tariff.vndPerKm) / 1000) * 1000,
-          );
+          const feeVnd = scaleTollVnd(segKm * tariff.vndPerKm, vehicleGroup);
           results.push({
             id: single.id,
             name: single.name,
@@ -405,7 +490,7 @@ export function analyzeRouteTolls(
             coordIndex: single.coordIndex,
             boothRole: 'exit',
             feeVnd,
-            feeNote: `Ước tính thu phí kín ETC (~${Math.round(segKm)} km · Xe <12 chỗ)`,
+            feeNote: `Ước tính thu phí kín ETC (~${Math.round(segKm)} km · Nhóm ${vehicleGroup})`,
           });
         }
         continue;
@@ -421,8 +506,8 @@ export function analyzeRouteTolls(
           routeDistanceMeters: c.routeDistanceMeters,
           coordIndex: c.coordIndex,
           boothRole: 'open',
-          feeVnd: tariff.flatFeeVnd,
-          feeNote: 'Trạm thu phí ETC lượt · Xe <12 chỗ',
+          feeVnd: scaleTollVnd(tariff.flatFeeVnd, vehicleGroup),
+          feeNote: `Trạm thu phí ETC lượt · Nhóm ${vehicleGroup}`,
         });
         continue;
       }
@@ -438,10 +523,10 @@ export function analyzeRouteTolls(
       routeDistanceMeters: c.routeDistanceMeters,
       coordIndex: c.coordIndex,
       boothRole: 'open',
-      feeVnd: c.chargeVnd,
+      feeVnd: c.chargeVnd !== null ? scaleTollVnd(c.chargeVnd, vehicleGroup) : null,
       feeNote:
         c.chargeVnd !== null
-          ? 'Theo dữ liệu thẻ charge OpenStreetMap'
+          ? `Theo dữ liệu OSM · Nhóm ${vehicleGroup}`
           : 'Trạm thu phí ETC (chưa có biểu giá)',
     });
   }
@@ -452,9 +537,10 @@ export function analyzeRouteTolls(
 export async function fetchRouteTolls(
   route: RouteOption,
   externalSignal?: AbortSignal,
+  vehicleGroup: VehicleTollGroup = 1,
 ): Promise<RouteTollBooth[]> {
   const [[minLat, minLng], [maxLat, maxLng]] = route.bounds;
-  const baseTolls = analyzeRouteTolls(route);
+  const baseTolls = analyzeRouteTolls(route, [], vehicleGroup);
   const spanLat = maxLat - minLat;
   const spanLng = maxLng - minLng;
 
@@ -465,7 +551,7 @@ export async function fetchRouteTolls(
 
   const bbox = `${(minLat - 0.006).toFixed(4)},${(minLng - 0.006).toFixed(4)},${(maxLat + 0.006).toFixed(4)},${(maxLng + 0.006).toFixed(4)}`;
   const cached = tollCache.get(bbox);
-  if (cached) return analyzeRouteTolls(route, cached);
+  if (cached) return analyzeRouteTolls(route, cached, vehicleGroup);
 
   const query = `[out:json][timeout:6];(node["barrier"="toll_booth"](${bbox});way["barrier"="toll_booth"](${bbox}););out body center 60;`;
   const elements = await queryOverpass<OverpassTollRaw>(query, 6000, externalSignal);
@@ -485,7 +571,7 @@ export async function fetchRouteTolls(
     });
   }
 
-  const merged = analyzeRouteTolls(route, osmItems);
+  const merged = analyzeRouteTolls(route, osmItems, vehicleGroup);
   if (tollCache.size >= MAX_TOLL_CACHE) {
     const oldest = tollCache.keys().next().value;
     if (oldest !== undefined) tollCache.delete(oldest);

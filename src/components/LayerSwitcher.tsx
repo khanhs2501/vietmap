@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from 'react';
-import { Check, Layers, Gauge } from 'lucide-react';
+import { Check, Layers, Gauge, AlertTriangle, Activity } from 'lucide-react';
 import type { CameraPerspective, TileLayerId } from '../types/map';
 import CameraPerspectiveSwitcher from './CameraPerspectiveSwitcher';
 
@@ -10,6 +10,11 @@ interface LayerSwitcherProps {
   activeLayer: TileLayerId;
   showSatelliteLabels: boolean;
   showSpeedSigns: boolean;
+  showCommunityReports?: boolean;
+  onToggleCommunityReports?: () => void;
+  hasTomTomKey?: boolean;
+  showTrafficOverlay?: boolean;
+  onToggleTrafficOverlay?: () => void;
   onRestore3D?: () => void;
   onChangeLayer: (layer: TileLayerId) => void;
   onToggleSatelliteLabels: () => void;
@@ -86,6 +91,11 @@ export default function LayerSwitcher({
   activeLayer,
   showSatelliteLabels,
   showSpeedSigns,
+  showCommunityReports = true,
+  onToggleCommunityReports,
+  hasTomTomKey = false,
+  showTrafficOverlay = false,
+  onToggleTrafficOverlay,
   onRestore3D,
   onChangeLayer,
   onToggleSatelliteLabels,
@@ -295,6 +305,54 @@ export default function LayerSwitcher({
                 />
               </button>
             </label>
+
+            {onToggleCommunityReports && (
+              <label className="flex items-center justify-between gap-2 px-1 py-1 rounded-lg cursor-pointer">
+                <span className="flex items-center gap-1.5 text-xs font-semibold">
+                  <AlertTriangle className="w-3.5 h-3.5 text-purple-500" />
+                  Báo cáo cộng đồng
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={showCommunityReports}
+                  onClick={onToggleCommunityReports}
+                  className={`relative w-9 h-5 rounded-full transition-colors cursor-pointer ${
+                    showCommunityReports ? 'bg-purple-600' : isDark ? 'bg-slate-700' : 'bg-slate-300'
+                  }`}
+                >
+                  <span
+                    className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                      showCommunityReports ? 'translate-x-4' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </label>
+            )}
+
+            {hasTomTomKey && onToggleTrafficOverlay && (
+              <label className="flex items-center justify-between gap-2 px-1 py-1 rounded-lg cursor-pointer">
+                <span className="flex items-center gap-1.5 text-xs font-semibold">
+                  <Activity className="w-3.5 h-3.5 text-emerald-500" />
+                  Giao thông trực tiếp (TomTom)
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={showTrafficOverlay}
+                  onClick={onToggleTrafficOverlay}
+                  className={`relative w-9 h-5 rounded-full transition-colors cursor-pointer ${
+                    showTrafficOverlay ? 'bg-emerald-600' : isDark ? 'bg-slate-700' : 'bg-slate-300'
+                  }`}
+                >
+                  <span
+                    className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                      showTrafficOverlay ? 'translate-x-4' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </label>
+            )}
           </div>
         </div>
       )}

@@ -1,11 +1,13 @@
 import { memo, useEffect, useRef } from 'react';
 import { Volume2, VolumeX, X, AlertTriangle } from 'lucide-react';
 import type { CurrentSpeedLimit } from '../types/map';
+import { playNavChime, speakVietnamese } from '../utils/soundAlerts';
 
 interface SpeedHudProps {
   speedKmh: number;
   speedLimit: CurrentSpeedLimit | null;
   alertMuted: boolean;
+  voiceEnabled?: boolean;
   onToggleAlertMute: () => void;
   onClose?: () => void;
   isNavigating?: boolean;
@@ -14,35 +16,11 @@ interface SpeedHudProps {
   isDark?: boolean;
 }
 
-function playOverspeedChime(): void {
-  try {
-    const AudioCtx =
-      window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(880, ctx.currentTime);
-    osc.frequency.setValueAtTime(660, ctx.currentTime + 0.12);
-    gain.gain.setValueAtTime(0.08, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.3);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.32);
-    window.setTimeout(() => {
-      void ctx.close();
-    }, 500);
-  } catch {
-    // Ignore audio context autoplay errors
-  }
-}
-
 function SpeedHud({
   speedKmh,
   speedLimit,
   alertMuted,
+  voiceEnabled = false,
   onToggleAlertMute,
   onClose,
   isNavigating = false,
@@ -54,15 +32,20 @@ function SpeedHud({
   const limit = speedLimit?.limitKmh ?? null;
   const isOverspeed = speedLimit?.source === 'osm' && limit !== null && roundedSpeed > limit + 3;
   const lastAlertAtRef = useRef<number>(0);
+  const lastVoiceAtRef = useRef<number>(0);
 
   useEffect(() => {
     if (!isOverspeed || alertMuted) return;
     const now = Date.now();
     if (now - lastAlertAtRef.current >= 8000) {
       lastAlertAtRef.current = now;
-      playOverspeedChime();
+      playNavChime('overspeed');
     }
-  }, [isOverspeed, alertMuted]);
+    if (voiceEnabled && limit !== null && now - lastVoiceAtRef.current >= 15000) {
+      lastVoiceAtRef.current = now;
+      speakVietnamese(`Bạn đang vượt tốc độ giới hạn ${limit} ki lô mét trên giờ`);
+    }
+  }, [isOverspeed, alertMuted, voiceEnabled, limit]);
 
   const positionClass = isNavigating
     ? 'fixed bottom-24 left-4 z-[1140]'

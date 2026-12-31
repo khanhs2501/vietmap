@@ -87,14 +87,55 @@ interface ValhallaResponse {
   alternates?: Array<{ trip: ValhallaTripRaw }>;
 }
 
-const OSRM_MODE_ENDPOINTS: Record<Exclude<TravelMode, 'motorcycle'>, string[]> = {
+const OSRM_MODE_ENDPOINTS: Record<
+  Exclude<TravelMode, 'motorcycle'>,
+  Array<{ proxy: string; direct: string }>
+> = {
   driving: [
-    'https://routing.openstreetmap.de/routed-car/route/v1/driving',
-    'https://router.project-osrm.org/route/v1/driving',
+    {
+      proxy: '/api/osrm/driving-de',
+      direct: 'https://routing.openstreetmap.de/routed-car/route/v1/driving',
+    },
+    {
+      proxy: '/api/osrm/driving-main',
+      direct: 'https://router.project-osrm.org/route/v1/driving',
+    },
   ],
-  cycling: ['https://routing.openstreetmap.de/routed-bike/route/v1/bike'],
-  walking: ['https://routing.openstreetmap.de/routed-foot/route/v1/foot'],
+  cycling: [
+    {
+      proxy: '/api/osrm/cycling',
+      direct: 'https://routing.openstreetmap.de/routed-bike/route/v1/bike',
+    },
+  ],
+  walking: [
+    {
+      proxy: '/api/osrm/walking',
+      direct: 'https://routing.openstreetmap.de/routed-foot/route/v1/foot',
+    },
+  ],
 };
+
+function canUseSameOriginProxy(): boolean {
+  return typeof window !== 'undefined' && /^https?:$/.test(window.location.protocol);
+}
+
+async function fetchWithProxyFallback(
+  proxyUrl: string,
+  directUrl: string,
+  init: RequestInit,
+): Promise<Response> {
+  if (canUseSameOriginProxy()) {
+    try {
+      const proxied = await fetch(proxyUrl, init);
+      if (proxied.ok || (proxied.status !== 404 && proxied.status < 500)) {
+        return proxied;
+      }
+    } catch {
+      if (init.signal?.aborted) throw new RoutingError('ABORTED', 'Đã hủy tính lộ trình.');
+    }
+  }
+  return fetch(directUrl, init);
+}
 
 function computeBounds(coords: [number, number][]): [[number, number], [number, number]] {
   let minLat = coords[0][0];
@@ -432,15 +473,19 @@ async function calculateValhallaRoutes(
       },
     };
 
-    const res = await fetch('https://valhalla1.openstreetmap.de/route', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
+    const res = await fetchWithProxyFallback(
+      '/api/valhalla/route',
+      'https://valhalla1.openstreetmap.de/route',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify(payload),
+        signal,
       },
-      body: JSON.stringify(payload),
-      signal,
-    });
+    );
 
     if (res.status === 429) {
       throw new RoutingError(
@@ -504,7 +549,7 @@ async function calculateValhallaRoutes(
 
 async function calculateOsrmRoutes(
   points: LatLng[],
-  endpoints: string[],
+  endpoints: Array<{ proxy: string; direct: string }>,
   externalSignal?: AbortSignal,
 ): Promise<RouteOption[]> {
   const coordString = points.map((p) => `${p.lng.toFixed(6)},${p.lat.toFixed(6)}`).join(';');
@@ -512,13 +557,17 @@ async function calculateOsrmRoutes(
 
   let lastError: RoutingError | null = null;
 
-  for (const baseUrl of endpoints) {
+  for (const endpoint of endpoints) {
     const { signal, cleanup } = linkTimeout(10000, externalSignal);
     try {
-      const res = await fetch(`${baseUrl}/${coordString}?${query}`, {
-        signal,
-        headers: { Accept: 'application/json' },
-      });
+      const res = await fetchWithProxyFallback(
+        `${endpoint.proxy}/${coordString}?${query}`,
+        `${endpoint.direct}/${coordString}?${query}`,
+        {
+          signal,
+          headers: { Accept: 'application/json' },
+        },
+      );
 
       if (res.status === 429) {
         lastError = new RoutingError(

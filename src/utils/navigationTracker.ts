@@ -1,4 +1,4 @@
-import type { LatLng, NavigationProgress, RouteOption, SpeedSign } from '../types/map';
+import type { LatLng, LiveGpsFix, NavigationProgress, RouteOption, SpeedSign } from '../types/map';
 import { computeBearing, haversineDistance } from './formatters';
 
 interface RouteSpatialCache {
@@ -360,3 +360,44 @@ export function interpolateAlongRoute(
     done: false,
   };
 }
+
+/**
+ * Snap displayed GPS fix onto the route centerline when accuracy is good and
+ * deviation stays within maxSnapMeters, preventing arrow drift into buildings.
+ */
+export function snapFixToRoute(
+  fix: LiveGpsFix,
+  progress: NavigationProgress | null,
+  maxSnapMeters = 35,
+): LiveGpsFix {
+  if (!progress || progress.isOffRoute || progress.distanceFromRoute > maxSnapMeters) {
+    return fix;
+  }
+  return {
+    ...fix,
+    lat: progress.snappedPoint.lat,
+    lng: progress.snappedPoint.lng,
+  };
+}
+
+/**
+ * Debounce off-route detection so a single noisy GPS reading never triggers rerouting.
+ * Requires 3 consecutive off-route readings (or >120 m off with <=35 m GPS accuracy).
+ */
+export function updateOffRouteStreak(
+  currentStreak: number,
+  progress: NavigationProgress | null,
+  accuracy: number | null,
+): { streak: number; shouldReroute: boolean } {
+  if (!progress?.isOffRoute) {
+    return { streak: 0, shouldReroute: false };
+  }
+  if (accuracy !== null && accuracy > 50) {
+    return { streak: currentStreak, shouldReroute: false };
+  }
+  const streak = currentStreak + 1;
+  const shouldReroute =
+    streak >= 3 || (progress.distanceFromRoute > 120 && (accuracy ?? 0) <= 35);
+  return { streak, shouldReroute };
+}
+

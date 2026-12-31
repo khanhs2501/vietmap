@@ -1,7 +1,39 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { LiveGpsFix } from '../types/map';
 import { computeBearing, haversineDistance } from '../utils/formatters';
+import { shortestAngleDelta } from '../utils/camera3d';
 import { classifyGeolocationError, queryBrowserGeoPermission } from './useGeolocation';
+
+export function smoothGpsFix(prev: LiveGpsFix | null, raw: LiveGpsFix): LiveGpsFix | null {
+  if (!prev) return raw;
+  const dt = (raw.timestamp - prev.timestamp) / 1000;
+  if (dt > 0 && dt <= 10) {
+    const dist = haversineDistance(prev, raw);
+    if (dist / dt > 62 && (raw.accuracy ?? 0) > 45) {
+      return null;
+    }
+  }
+  const posAlpha = (raw.accuracy ?? 15) <= 25 ? 0.85 : 0.55;
+  const lat = prev.lat + (raw.lat - prev.lat) * posAlpha;
+  const lng = prev.lng + (raw.lng - prev.lng) * posAlpha;
+  const speedRaw = prev.speedKmh + (raw.speedKmh - prev.speedKmh) * 0.35;
+  const speedKmh = speedRaw < 1.2 ? 0 : speedRaw;
+  let heading: number | null = raw.heading;
+  if (raw.heading !== null && prev.heading !== null) {
+    const wrapped = (prev.heading + shortestAngleDelta(prev.heading, raw.heading) * 0.4 + 360) % 360;
+    heading = wrapped;
+  } else if (raw.heading === null) {
+    heading = prev.heading;
+  }
+  return {
+    lat,
+    lng,
+    speedKmh,
+    heading,
+    accuracy: raw.accuracy,
+    timestamp: raw.timestamp,
+  };
+}
 
 export interface LiveTrackingState {
   fix: LiveGpsFix | null;
@@ -94,7 +126,7 @@ export function useLiveTracking(enabled: boolean): LiveTrackingState {
         }
       }
 
-      const nextFix: LiveGpsFix = {
+      const rawFix: LiveGpsFix = {
         lat: currLat,
         lng: currLng,
         speedKmh: speedKmh < 1.2 ? 0 : speedKmh,
@@ -102,9 +134,11 @@ export function useLiveTracking(enabled: boolean): LiveTrackingState {
         accuracy,
         timestamp: now,
       };
-      lastFixRef.current = nextFix;
+      const smoothed = smoothGpsFix(prev, rawFix);
+      if (!smoothed) return;
+      lastFixRef.current = smoothed;
       lastGoodFixAtRef.current = Date.now();
-      setFix(nextFix);
+      setFix(smoothed);
       setError(null);
     };
 

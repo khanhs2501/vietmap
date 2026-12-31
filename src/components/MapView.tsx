@@ -11,10 +11,15 @@ import {
   useMap,
   useMapEvents,
 } from 'react-leaflet';
-import type L from 'leaflet';
-import { Plus, Minus, LocateFixed, Loader2, X, Crosshair, Gauge } from 'lucide-react';
+import 'leaflet/dist/leaflet.css';
+import L from 'leaflet';
+import { Plus, Minus, LocateFixed, Loader2, X, Crosshair, Gauge, AlertTriangle } from 'lucide-react';
 import type {
+  CommunityReport,
   ContextMenuState,
+  CorridorPoi,
+  FitBoundsTarget,
+  FlyTarget,
   LatLng,
   LiveGpsFix,
   MapBounds,
@@ -41,7 +46,9 @@ import {
   createTollBoothIcon,
   createUserLocationIcon,
   createWaypointIcon,
+  fixLeafletDefaultIcon,
 } from '../utils/leafletIcons';
+import { COMMUNITY_REPORT_LABELS } from '../services/communityService';
 import { formatVnd } from '../services/tollService';
 import {
   computePolylineLength,
@@ -55,16 +62,35 @@ import { attachMapLongPress } from '../utils/mapLongPress';
 import { useMapLoad } from '../hooks/useMapLoad';
 import MapLoadOverlay from './MapLoadOverlay';
 
-export interface FlyTarget {
-  lat: number;
-  lng: number;
-  zoom: number;
-  ts: number;
+fixLeafletDefaultIcon();
+
+export type { FlyTarget, FitBoundsTarget };
+
+const REPORT_BADGE_COLORS: Record<CommunityReport['kind'], { bg: string; label: string }> = {
+  camera: { bg: '#7c3aed', label: 'CAM' },
+  traffic_jam: { bg: '#ea580c', label: 'KẸT' },
+  flood: { bg: '#0284c7', label: 'NGẬP' },
+  roadwork: { bg: '#d97706', label: 'SỬA' },
+  accident: { bg: '#dc2626', label: 'TN' },
+};
+
+function createReportMarkerIcon(kind: CommunityReport['kind']): L.DivIcon {
+  const cfg = REPORT_BADGE_COLORS[kind] ?? REPORT_BADGE_COLORS.traffic_jam;
+  return L.divIcon({
+    className: 'vietmaps-report-icon',
+    html: `<div style="background:${cfg.bg};color:#fff;font-size:9px;font-weight:800;padding:2px 6px;border-radius:999px;border:2px solid #fff;box-shadow:0 3px 8px rgba(15,23,42,.32);white-space:nowrap;">${cfg.label}</div>`,
+    iconSize: [38, 22],
+    iconAnchor: [19, 11],
+  });
 }
 
-export interface FitBoundsTarget {
-  bounds: [[number, number], [number, number]];
-  ts: number;
+function createCorridorPoiIcon(): L.DivIcon {
+  return L.divIcon({
+    className: 'vietmaps-corridor-icon',
+    html: `<div style="width:22px;height:22px;border-radius:999px;background:#0f766e;color:#fff;font-size:12px;font-weight:800;display:flex;align-items:center;justify-content:center;border:2px solid #fff;box-shadow:0 3px 8px rgba(15,23,42,.3);">+</div>`,
+    iconSize: [22, 22],
+    iconAnchor: [11, 11],
+  });
 }
 
 interface MapViewProps {
@@ -90,6 +116,12 @@ interface MapViewProps {
   autoFollow: boolean;
   speedSigns: SpeedSign[];
   tollBooths?: RouteTollBooth[];
+  communityReports?: CommunityReport[];
+  showCommunityReports?: boolean;
+  corridorPois?: CorridorPoi[];
+  tomtomApiKey?: string;
+  showTrafficOverlay?: boolean;
+  currentUserUid?: string | null;
   measurePoints: LatLng[];
   locatingGps: boolean;
   flyTarget: FlyTarget | null;
@@ -106,6 +138,11 @@ interface MapViewProps {
   onToggleSpeedHud: () => void;
   onUserManualPan: () => void;
   onCancelMapPick: () => void;
+  onConfirmReport?: (report: CommunityReport) => void;
+  onResolveReport?: (report: CommunityReport) => void;
+  onDeleteReport?: (reportId: string) => void;
+  onAddCorridorStop?: (place: Place) => void;
+  onOpenReportModal?: () => void;
 }
 
 const TILE_CONFIG: Record<
@@ -367,6 +404,12 @@ function MapView({
   autoFollow,
   speedSigns,
   tollBooths = [],
+  communityReports = [],
+  showCommunityReports = true,
+  corridorPois = [],
+  tomtomApiKey = '',
+  showTrafficOverlay = false,
+  currentUserUid = null,
   measurePoints,
   locatingGps,
   flyTarget,
@@ -383,6 +426,11 @@ function MapView({
   onToggleSpeedHud,
   onUserManualPan,
   onCancelMapPick,
+  onConfirmReport,
+  onResolveReport,
+  onDeleteReport,
+  onAddCorridorStop,
+  onOpenReportModal,
 }: MapViewProps) {
   const mapInstanceRef = useRef<L.Map | null>(null);
   const zoomHoldRef = useRef<{
@@ -479,6 +527,15 @@ function MapView({
             url="https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}"
             maxZoom={19}
             maxNativeZoom={16}
+          />
+        )}
+
+        {showTrafficOverlay && tomtomApiKey.trim().length > 0 && (
+          <TileLayer
+            key="tomtom-traffic-flow"
+            url={`https://api.tomtom.com/traffic/map/4/tile/flow/relative0/{z}/{x}/{y}.png?key=${encodeURIComponent(tomtomApiKey.trim())}`}
+            opacity={0.78}
+            maxZoom={19}
           />
         )}
 
@@ -861,6 +918,103 @@ function MapView({
             </Tooltip>
           </Marker>
         )}
+
+        {/* Search-along-route corridor POI markers */}
+        {corridorPois.map((poi) => (
+          <Marker
+            key={poi.id}
+            position={[poi.lat, poi.lng]}
+            icon={createCorridorPoiIcon()}
+            zIndexOffset={780}
+          >
+            <Popup>
+              <div className="max-w-[210px] space-y-1.5 text-xs">
+                <p className="font-bold text-slate-900">{poi.name}</p>
+                <p className="text-[11px] text-slate-500">
+                  Cách đầu tuyến {formatDistance(poi.alongRouteMeters)} · lệch {poi.detourMeters} m
+                </p>
+                {onAddCorridorStop && (
+                  <button
+                    type="button"
+                    onClick={() => onAddCorridorStop(poi)}
+                    className="w-full py-1.5 rounded-lg bg-blue-600 text-white font-bold text-[11px] cursor-pointer"
+                  >
+                    + Thêm điểm dừng
+                  </button>
+                )}
+              </div>
+            </Popup>
+          </Marker>
+        ))}
+
+        {/* Community road reports */}
+        {showCommunityReports &&
+          communityReports.map((report) => {
+            const label = COMMUNITY_REPORT_LABELS[report.kind] ?? 'Sự cố';
+            const isOwner = Boolean(currentUserUid && report.authorUid === currentUserUid);
+            const confirmed = Boolean(currentUserUid && report.confirmedBy.includes(currentUserUid));
+            const resolved = Boolean(currentUserUid && report.resolvedBy.includes(currentUserUid));
+            return (
+              <Marker
+                key={report.id}
+                position={[report.lat, report.lng]}
+                icon={createReportMarkerIcon(report.kind)}
+                zIndexOffset={860}
+              >
+                <Popup>
+                  <div className="max-w-[220px] space-y-1.5 text-xs text-slate-900">
+                    <p className="font-bold">
+                      {label}
+                      {report.kind === 'camera' && report.speedLimit > 0
+                        ? ` (${report.speedLimit} km/h)`
+                        : ''}
+                    </p>
+                    {report.note && <p className="text-[11px] text-slate-600">{report.note}</p>}
+                    <p className="text-[10px] text-slate-400">
+                      Báo bởi {report.authorName} · {report.confirmCount} xác nhận
+                    </p>
+                    <div className="flex items-center gap-1 pt-1">
+                      {!isOwner && onConfirmReport && (
+                        <button
+                          type="button"
+                          onClick={() => onConfirmReport(report)}
+                          className={`flex-1 py-1 rounded-lg text-[10px] font-bold cursor-pointer ${
+                            confirmed
+                              ? 'bg-emerald-600 text-white'
+                              : 'bg-emerald-100 text-emerald-800'
+                          }`}
+                        >
+                          Còn ({report.confirmCount})
+                        </button>
+                      )}
+                      {!isOwner && onResolveReport && (
+                        <button
+                          type="button"
+                          onClick={() => onResolveReport(report)}
+                          className={`flex-1 py-1 rounded-lg text-[10px] font-bold cursor-pointer ${
+                            resolved
+                              ? 'bg-slate-700 text-white'
+                              : 'bg-slate-200 text-slate-800'
+                          }`}
+                        >
+                          Đã hết ({report.resolveCount})
+                        </button>
+                      )}
+                      {isOwner && onDeleteReport && (
+                        <button
+                          type="button"
+                          onClick={() => onDeleteReport(report.id)}
+                          className="flex-1 py-1 rounded-lg bg-rose-100 text-rose-700 text-[10px] font-bold cursor-pointer"
+                        >
+                          Xóa báo cáo
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </Popup>
+              </Marker>
+            );
+          })}
       </MapContainer>
 
       {/* Pick-on-map floating helper banner */}
@@ -894,12 +1048,29 @@ function MapView({
         </div>
       )}
 
-      {/* Bottom-right floating controls: Speedometer toggle, Locate Me, Zoom +/- */}
+      {/* Bottom-right floating controls: Report, Speedometer toggle, Locate Me, Zoom +/- */}
       <div
         className={`map-controls fixed right-3 md:right-4 z-[1040] flex flex-col gap-2 transition-all ${
           isNavigating ? 'bottom-24' : 'bottom-16'
         }`}
       >
+        {!isNavigating && onOpenReportModal && (
+          <button
+            id="report-incident-btn"
+            type="button"
+            onClick={onOpenReportModal}
+            className={`w-10 h-10 rounded-xl shadow-lg border backdrop-blur-md flex items-center justify-center transition-all cursor-pointer ${
+              isDark
+                ? 'bg-slate-900/90 border-purple-500/50 text-purple-300 hover:bg-slate-800'
+                : 'bg-white/95 border-purple-200 text-purple-700 hover:bg-purple-50'
+            }`}
+            title="Báo cáo sự cố / camera phạt nguội"
+            aria-label="Báo cáo sự cố hoặc camera"
+          >
+            <AlertTriangle className="w-5 h-5" />
+          </button>
+        )}
+
         {!isNavigating && (
           <button
             id="toggle-speed-hud-btn"

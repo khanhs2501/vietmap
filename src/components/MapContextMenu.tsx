@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { Navigation, Flag, MapPin, Copy, Ruler } from 'lucide-react';
+import { Navigation, Flag, MapPin, Copy, Ruler, AlertTriangle } from 'lucide-react';
 import type { ContextMenuState } from '../types/map';
 import { formatCoords } from '../utils/formatters';
 
@@ -11,6 +11,7 @@ interface MapContextMenuProps {
   onLookupAddress: (lat: number, lng: number) => void;
   onStartMeasure: (lat: number, lng: number) => void;
   onCopyCoords: (lat: number, lng: number) => void;
+  onReportHere?: (lat: number, lng: number) => void;
   isDark?: boolean;
 }
 
@@ -22,6 +23,7 @@ export default function MapContextMenu({
   onLookupAddress,
   onStartMeasure,
   onCopyCoords,
+  onReportHere,
   isDark = false,
 }: MapContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
@@ -47,7 +49,7 @@ export default function MapContextMenu({
   if (!menu) return null;
 
   const menuWidth = 252;
-  const menuHeight = 272;
+  const menuHeight = onReportHere ? 320 : 272;
   const left = Math.min(Math.max(8, menu.x), Math.max(8, window.innerWidth - menuWidth - 8));
   const top = Math.min(Math.max(8, menu.y), Math.max(8, window.innerHeight - menuHeight - 8));
   const { lat, lng } = menu.latlng;
@@ -126,6 +128,23 @@ export default function MapContextMenu({
           </span>
           Đo khoảng cách từ đây
         </button>
+
+        {onReportHere && (
+          <button
+            type="button"
+            className={itemClass}
+            onClick={() => {
+              onReportHere(lat, lng);
+              onClose();
+            }}
+            role="menuitem"
+          >
+            <span className="w-7 h-7 rounded-full bg-purple-500/15 text-purple-600 flex items-center justify-center shrink-0">
+              <AlertTriangle className="w-3.5 h-3.5" />
+            </span>
+            Báo cáo sự cố / camera tại đây
+          </button>
+        )}
 
         <button
           type="button"

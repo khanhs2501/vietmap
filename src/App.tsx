@@ -6,14 +6,13 @@ import type {
   ContextMenuState,
   CurrentSpeedLimit,
   DeviationEntry,
+  FitBoundsTarget,
+  FlyTarget,
   LatLng,
-  LiveGpsFix,
   MapBounds,
   MapPickTarget,
   MobileSheetSnap,
-  NavigationMode,
   Place,
-  RouteOption,
   RouteStep,
   RouteTollBooth,
   SidebarView,
@@ -22,7 +21,6 @@ import type {
   TravelMode,
   Waypoint,
 } from './types/map';
-import MapView, { type FitBoundsTarget, type FlyTarget } from './components/MapView';
 import MapErrorBoundary from './components/MapErrorBoundary';
 import SearchBar from './components/SearchBar';
 import CategoryBar from './components/CategoryBar';
@@ -37,6 +35,7 @@ import QuickInspectCard from './components/QuickInspectCard';
 import MeasureCard from './components/MeasureCard';
 import SpeedHud from './components/SpeedHud';
 import LiveNavigationHud from './components/LiveNavigationHud';
+import CommunityReportModal from './components/CommunityReportModal';
 import ToastContainer from './components/ToastContainer';
 import { useLocalStorage } from './hooks/useLocalStorage';
 import { useGeolocation } from './hooks/useGeolocation';
@@ -44,25 +43,24 @@ import { useLiveTracking } from './hooks/useLiveTracking';
 import { useDeviceHeading } from './hooks/useDeviceHeading';
 import { useDebounce } from './hooks/useDebounce';
 import { useToast } from './hooks/useToast';
+import { useCommunityReports } from './hooks/useCommunityReports';
+import { useRouteCalculation } from './hooks/useRouteCalculation';
+import { useNavigationSession } from './hooks/useNavigationSession';
 import {
   GeocodingError,
   reverseGeocode,
   searchNearbyCategory,
 } from './services/geocodingService';
-import { calculateRoutes, RoutingError } from './services/routingService';
 import { fetchSpeedSignsInBounds, lookupRoadSpeedLimit } from './services/speedLimitService';
-import { analyzeRouteTolls, fetchRouteTolls, formatVnd } from './services/tollService';
-import {
-  filterSignsAlongRoute,
-  interpolateAlongRoute,
-  trackPositionOnRoute,
-} from './utils/navigationTracker';
+import { VN_CURATED_CAMERAS } from './data/vnCameras';
 import { isWebGLSupported } from './utils/camera3d';
 import { addWaypointStop, removeWaypointAt, reorderWaypoints } from './utils/waypoints';
-import { formatCoords, formatDistance, generateId, haversineDistance } from './utils/formatters';
+import { formatCoords, generateId, haversineDistance } from './utils/formatters';
 import { buildUrlQuery, parseUrlState, syncUrlState } from './utils/urlSync';
+import { unlockAudio } from './utils/soundAlerts';
 
 const MapView3D = lazy(() => import('./components/MapView3D'));
+const MapView = lazy(() => import('./components/MapView'));
 
 const DEFAULT_CENTER: LatLng = { lat: 21.028511, lng: 105.854165 }; // Hồ Hoàn Kiếm, Hà Nội
 const DEFAULT_ZOOM = 13;
@@ -99,19 +97,6 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
   }
 }
 
-function speakVietnamese(text: string): void {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-  try {
-    window.speechSynthesis.cancel();
-    const utter = new SpeechSynthesisUtterance(text);
-    utter.lang = 'vi-VN';
-    utter.rate = 1.04;
-    window.speechSynthesis.speak(utter);
-  } catch {
-    // Ignore speech synthesis failures gracefully
-  }
-}
-
 export default function App() {
   const initialUrl = useMemo(
     () => (typeof window !== 'undefined' ? parseUrlState(window.location.search) : {}),
@@ -125,6 +110,19 @@ export default function App() {
   );
   const [showSpeedSigns, setShowSpeedSigns] = useLocalStorage<boolean>(
     'vietmaps_speed_signs_v1',
+    false,
+  );
+  const [showVnCuratedCameras, setShowVnCuratedCameras] = useLocalStorage<boolean>(
+    'vietmaps_vn_cams_v1',
+    true,
+  );
+  const [showCommunityReports, setShowCommunityReports] = useLocalStorage<boolean>(
+    'vietmaps_community_v1',
+    true,
+  );
+  const [tomtomApiKey, setTomTomApiKey] = useLocalStorage<string>('vietmaps_tomtom_key_v1', '');
+  const [showTrafficOverlay, setShowTrafficOverlay] = useLocalStorage<boolean>(
+    'vietmaps_traffic_overlay_v1',
     false,
   );
   const [voiceEnabled, setVoiceEnabled] = useLocalStorage<boolean>('vietmaps_voice_v1', true);
@@ -203,7 +201,11 @@ export default function App() {
   // Distance measurement tool
   const [measurePoints, setMeasurePoints] = useState<LatLng[]>([]);
 
-  // Routing state
+  // Community report modal
+  const [reportModalOpen, setReportModalOpen] = useState(false);
+  const [reportLocation, setReportLocation] = useState<LatLng>(DEFAULT_CENTER);
+
+  // Routing inputs
   const [travelMode, setTravelMode] = useState<TravelMode>(
     initialUrl.directions?.mode ?? 'driving',
   );
@@ -232,16 +234,7 @@ export default function App() {
     return createDefaultWaypoints();
   });
 
-  const [routes, setRoutes] = useState<RouteOption[]>([]);
-  const [selectedRouteIndex, setSelectedRouteIndex] = useState(0);
-  const [activeStep, setActiveStep] = useState<RouteStep | null>(null);
-  const [loadingRoute, setLoadingRoute] = useState(false);
-  const [routeError, setRouteError] = useState<string | null>(null);
-  const forceRouteRefreshRef = useRef(false);
-  const [routeRetryToken, setRouteRetryToken] = useState(0);
-  const [routeTolls, setRouteTolls] = useState<RouteTollBooth[]>([]);
-
-  // Live navigation & speedometer state
+  // 2D / 3D rendering fallback & camera perspective
   const [useBasicMap, setUseBasicMap] = useState(() => {
     const conn = (
       navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }
@@ -259,12 +252,6 @@ export default function App() {
   const [locationPromptDismissed, setLocationPromptDismissed] = useState(false);
 
   const [showSpeedHud, setShowSpeedHud] = useState(false);
-  const [navigationMode, setNavigationMode] = useState<NavigationMode>('off');
-  const [autoFollow, setAutoFollow] = useState(true);
-  const [rerouting, setRerouting] = useState(false);
-  const [simSpeedMultiplier, setSimSpeedMultiplier] = useState(1);
-  const [simulatedFix, setSimulatedFix] = useState<LiveGpsFix | null>(null);
-
   const [customCameras, setCustomCameras] = useLocalStorage<SpeedSign[]>('vietmaps_cameras_v1', []);
   const [deviationLogEnabled, setDeviationLogEnabled] = useLocalStorage<boolean>(
     'vietmaps_log_enabled_v1',
@@ -295,44 +282,164 @@ export default function App() {
   } = useGeolocation();
 
   const [followMe, setFollowMe] = useState(false);
-  const liveTrackingEnabled = navigationMode === 'gps' || showSpeedHud || followMe;
+  // Navigation mode tracked via bridge ref to satisfy liveTrackingEnabled before hook mounts
+  const [navModeMirror, setNavModeMirror] = useState<'off' | 'gps' | 'simulate'>('off');
+  const liveTrackingEnabled = navModeMirror === 'gps' || showSpeedHud || followMe;
   const { fix: gpsLiveFix, error: liveTrackingError } = useLiveTracking(liveTrackingEnabled);
   const { heading: deviceHeading, requestCompassPermission } = useDeviceHeading(
-    navigationMode === 'gps' || showSpeedHud || (followHeading && userLocation !== null),
+    navModeMirror === 'gps' || showSpeedHud || (followHeading && userLocation !== null),
   );
   const { toasts, addToast, removeToast } = useToast();
 
-  const rerouteAbortRef = useRef<AbortController | null>(null);
-  const rerouteLegOffsetRef = useRef<number>(0);
-  const loggedCurrentOffRouteRef = useRef<boolean>(false);
   const sheetDragStartY = useRef<number | null>(null);
-  const simDistanceRef = useRef<number>(0);
-  const lastRerouteAtRef = useRef<number>(0);
   const lastSpeedLookupPosRef = useRef<LatLng | null>(null);
-  const spokenKeysRef = useRef<Set<string>>(new Set());
-  const alertedCamerasRef = useRef<Set<string>>(new Set());
-  const alertedTollsRef = useRef<Set<string>>(new Set());
-  const navCoordHintRef = useRef<number>(0);
-  const lastVisibleSignsRef = useRef<{ sig: string; items: SpeedSign[] }>({ sig: '', items: [] });
-  const lastVisibleTollsRef = useRef<{ sig: string; items: RouteTollBooth[] }>({
-    sig: '',
-    items: [],
-  });
   const autoLocatedRef = useRef<boolean>(false);
-  const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
-  const arrivedAnnouncedRef = useRef<boolean>(false);
+  const lastFollowRef = useRef<{ lat: number; lng: number; at: number } | null>(null);
+  const [panNonce, setPanNonce] = useState(0);
 
   const isDark = activeLayer === 'dark';
-  const isNavigating = navigationMode !== 'off';
-  const activeRoute = routes[selectedRouteIndex] ?? null;
-  const activeLiveFix: LiveGpsFix | null =
-    navigationMode === 'simulate' ? simulatedFix : gpsLiveFix;
+
+  const triggerFlyTo = useCallback((lat: number, lng: number, zoom = 16) => {
+    setFlyTarget({ lat, lng, zoom, ts: Date.now() });
+  }, []);
+
+  const triggerFitBounds = useCallback((bounds: [[number, number], [number, number]]) => {
+    setFitBoundsTarget({ bounds, ts: Date.now() });
+  }, []);
+
+  const resolvedWaypoints = useMemo(
+    () => waypoints.filter((w): w is Waypoint & { place: Place } => w.place !== null),
+    [waypoints],
+  );
+
+  // Community reports & optional private Google cloud sync
+  const handleMergeLibrary = useCallback(
+    (nextFavs: Place[], nextRoutes: string[]) => {
+      setFavorites(nextFavs);
+      setSavedRoutes(nextRoutes);
+    },
+    [setFavorites, setSavedRoutes],
+  );
+
+  const community = useCommunityReports({
+    enabled: showCommunityReports,
+    favorites,
+    savedRoutes,
+    onMergeLibrary: handleMergeLibrary,
+    addToast,
+  });
+
+  // Route calculation, tolls (Nhóm 1–5), corridor POI search, and offline packs
+  const routing = useRouteCalculation({
+    navigationMode: navModeMirror,
+    sidebarView,
+    resolvedWaypoints,
+    travelMode,
+    avoidHighways,
+    onFitBounds: triggerFitBounds,
+    onSetMobileSnap: setMobileSnap,
+    addToast,
+  });
+
+  // Debounced Overpass speed signs, traffic lights & cameras fetch
+  const debouncedBounds = useDebounce(mapBounds, 500);
+  const shouldLoadSpeedSigns =
+    showSpeedSigns || showSpeedHud || navModeMirror !== 'off' || (sidebarView === 'directions' && routing.activeRoute !== null);
+
+  useEffect(() => {
+    if (!shouldLoadSpeedSigns || !debouncedBounds) {
+      if (!shouldLoadSpeedSigns) setSpeedSigns([]);
+      return;
+    }
+
+    const controller = new AbortController();
+    fetchSpeedSignsInBounds(debouncedBounds, controller.signal)
+      .then((signs) => {
+        if (!controller.signal.aborted) {
+          setSpeedSigns(signs);
+        }
+      })
+      .catch(() => {});
+
+    return () => controller.abort();
+  }, [shouldLoadSpeedSigns, debouncedBounds]);
+
+  // Merge Overpass signs + curated VN cameras + custom GeoJSON cameras (bounded to viewport)
+  const allSpeedSigns = useMemo(() => {
+    const extras: SpeedSign[] = [];
+    const inBounds = (s: SpeedSign) =>
+      !debouncedBounds ||
+      (s.lat >= debouncedBounds.south &&
+        s.lat <= debouncedBounds.north &&
+        s.lng >= debouncedBounds.west &&
+        s.lng <= debouncedBounds.east);
+
+    if (showVnCuratedCameras) {
+      for (const cam of VN_CURATED_CAMERAS) {
+        if (inBounds(cam)) extras.push(cam);
+      }
+    }
+    if (customCameras.length > 0) {
+      for (const cam of customCameras) {
+        if (inBounds(cam)) extras.push(cam);
+      }
+    }
+    return extras.length > 0 ? [...speedSigns, ...extras] : speedSigns;
+  }, [speedSigns, customCameras, showVnCuratedCameras, debouncedBounds]);
+
+  const handleRecordDeviation = useCallback(
+    (entry: DeviationEntry) => {
+      setDeviations((prev) => [entry, ...prev].slice(0, 100));
+    },
+    [setDeviations],
+  );
+
+  const handleClearTransientUi = useCallback(() => {
+    setQuickInspectPlace(null);
+    setMeasurePoints([]);
+    lastSpeedLookupPosRef.current = null;
+  }, []);
+
+  // Navigation session (GPS snap-to-road, 3-strike reroute, chimes/voice, Wake Lock)
+  const nav = useNavigationSession({
+    activeRoute: routing.activeRoute,
+    isDirectionsView: sidebarView === 'directions',
+    travelMode,
+    avoidHighways,
+    resolvedWaypoints,
+    gpsLiveFix,
+    allSpeedSigns,
+    routeTolls: routing.routeTolls,
+    communityReports: community.reports,
+    voiceEnabled,
+    alertMuted,
+    deviationLogEnabled,
+    onRecordDeviation: handleRecordDeviation,
+    use3D,
+    cameraPerspective,
+    setCameraPerspective,
+    requestCompassPermission,
+    rerouteLegOffsetRef: routing.rerouteLegOffsetRef,
+    setRoutes: routing.setRoutes,
+    setSelectedRouteIndex: routing.setSelectedRouteIndex,
+    onClearTransientUi: handleClearTransientUi,
+    onFitRouteBounds: triggerFitBounds,
+    addToast,
+  });
+
+  // Sync navigationMode into mirror state used by live tracking / route signature
+  useEffect(() => {
+    setNavModeMirror(nav.navigationMode);
+  }, [nav.navigationMode]);
+
+  const isNavigating = nav.isNavigating;
+  const activeRoute = routing.activeRoute;
+  const activeLiveFix = nav.activeLiveFix;
   // While live tracking is on, the blue dot follows the real GPS stream instead of the one-shot fix.
   const displayUserLocation: LatLng | null =
     liveTrackingEnabled && gpsLiveFix
       ? { lat: gpsLiveFix.lat, lng: gpsLiveFix.lng }
       : userLocation;
-  const lastFollowRef = useRef<{ lat: number; lng: number; at: number } | null>(null);
 
   // Auto-locate silently once if browser already granted GPS permission
   useEffect(() => {
@@ -354,13 +461,110 @@ export default function App() {
     }
   }, [liveTrackingError, addToast]);
 
-  const triggerFlyTo = useCallback((lat: number, lng: number, zoom = 16) => {
-    setFlyTarget({ lat, lng, zoom, ts: Date.now() });
-  }, []);
+  // Live current road speed limit lookup when moving
+  useEffect(() => {
+    if (!shouldLoadSpeedSigns) {
+      setCurrentSpeedLimit(null);
+      return;
+    }
+    const targetPos: LatLng | null = activeLiveFix ?? userLocation ?? mapCenter;
+    if (!targetPos) return;
 
-  const triggerFitBounds = useCallback((bounds: [[number, number], [number, number]]) => {
-    setFitBoundsTarget({ bounds, ts: Date.now() });
-  }, []);
+    const last = lastSpeedLookupPosRef.current;
+    if (last && haversineDistance(last, targetPos) < 40) return;
+    lastSpeedLookupPosRef.current = targetPos;
+
+    const controller = new AbortController();
+    lookupRoadSpeedLimit(targetPos, speedSigns, travelMode, controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted && res) {
+          setCurrentSpeedLimit(res);
+        }
+      })
+      .catch(() => {});
+
+    return () => controller.abort();
+  }, [shouldLoadSpeedSigns, activeLiveFix, userLocation, mapCenter, speedSigns, travelMode]);
+
+  // Sync URL state (skip replaceState while actively navigating to avoid main-thread stalls)
+  useEffect(() => {
+    if (isNavigating) return;
+    syncUrlState({
+      lat: mapCenter.lat,
+      lng: mapCenter.lng,
+      zoom: mapZoom,
+      layer: activeLayer,
+      selectedPlace: sidebarView === 'place' && selectedPlace ? selectedPlace : undefined,
+      directions:
+        sidebarView === 'directions' && resolvedWaypoints.length >= 2
+          ? {
+              mode: travelMode,
+              avoidHighways: travelMode === 'driving' && avoidHighways ? true : undefined,
+              waypoints: resolvedWaypoints.map((w) => ({
+                lat: w.place.lat,
+                lng: w.place.lng,
+                name: w.place.name,
+              })),
+            }
+          : undefined,
+    });
+  }, [
+    isNavigating,
+    mapCenter,
+    mapZoom,
+    activeLayer,
+    sidebarView,
+    selectedPlace,
+    resolvedWaypoints,
+    travelMode,
+    avoidHighways,
+  ]);
+
+  // Global keyboard shortcuts ('/' focuses search, 'Escape' closes overlays)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTyping =
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+
+      if (e.key === '/' && !isTyping && !isNavigating) {
+        e.preventDefault();
+        document.getElementById('map-search-input')?.focus();
+      } else if (e.key === 'Escape') {
+        setContextMenu(null);
+        setMapPickTarget(null);
+        setQuickInspectPlace(null);
+        setReportModalOpen(false);
+        if (measurePoints.length > 0) setMeasurePoints([]);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isNavigating, measurePoints.length]);
+
+  // Free-roam follow: keep the map centered on the moving GPS dot (outside navigation).
+  useEffect(() => {
+    if (!followMe || isNavigating || !nav.autoFollow || !gpsLiveFix) return;
+    const last = lastFollowRef.current;
+    const now = Date.now();
+    if (last) {
+      const moved = haversineDistance(last, gpsLiveFix);
+      if (now - last.at < 1200 || moved < 3) return;
+    }
+    lastFollowRef.current = { lat: gpsLiveFix.lat, lng: gpsLiveFix.lng, at: now };
+    setFlyTarget({ lat: gpsLiveFix.lat, lng: gpsLiveFix.lng, zoom: mapZoom, ts: now });
+  }, [followMe, isNavigating, nav.autoFollow, gpsLiveFix, mapZoom]);
+
+  // After the user browses away from the vehicle, jump back after ~30s of inactivity.
+  useEffect(() => {
+    if (!(isNavigating || followMe) || nav.autoFollow) return;
+    const timer = window.setTimeout(() => {
+      lastFollowRef.current = null;
+      nav.setAutoFollow(true);
+    }, 30_000);
+    return () => window.clearTimeout(timer);
+  }, [isNavigating, followMe, nav.autoFollow, nav.setAutoFollow, panNonce]);
 
   const addToHistory = useCallback(
     (place: Place) => {
@@ -408,585 +612,14 @@ export default function App() {
     [isFavoritePlace, setFavorites, addToast],
   );
 
-  const resolvedWaypoints = useMemo(
-    () => waypoints.filter((w): w is Waypoint & { place: Place } => w.place !== null),
-    [waypoints],
-  );
-
-  const routeSignature = useMemo(() => {
-    if (navigationMode !== 'off') return '';
-    if (sidebarView !== 'directions' || resolvedWaypoints.length < 2) return '';
-    const coords = resolvedWaypoints
-      .map((w) => `${w.place.lat.toFixed(6)},${w.place.lng.toFixed(6)}`)
-      .join(';');
-    const hwKey = travelMode === 'driving' && avoidHighways ? 'nohw' : 'hw';
-    return `${travelMode}|${hwKey}|${coords}|${routeRetryToken}`;
-  }, [navigationMode, sidebarView, resolvedWaypoints, travelMode, avoidHighways, routeRetryToken]);
-
-  useEffect(() => {
-    if (navigationMode !== 'off') return;
-    if (!routeSignature) {
-      setRoutes([]);
-      setSelectedRouteIndex(0);
-      setActiveStep(null);
-      setRouteError(null);
-      setLoadingRoute(false);
-      return;
-    }
-
-    const controller = new AbortController();
-    const refresh = forceRouteRefreshRef.current;
-    forceRouteRefreshRef.current = false;
-    setLoadingRoute(true);
-    setRoutes([]);
-    setRouteError(null);
-    setActiveStep(null);
-
-    const points: LatLng[] = resolvedWaypoints.map((w) => ({
-      lat: w.place.lat,
-      lng: w.place.lng,
-    }));
-
-    calculateRoutes(points, travelMode, controller.signal, {
-      avoidHighways: travelMode === 'driving' && avoidHighways,
-      refresh,
-    })
-      .then((calculated) => {
-        if (controller.signal.aborted) return;
-        rerouteLegOffsetRef.current = 0;
-        setRoutes(calculated);
-        setSelectedRouteIndex(0);
-        setLoadingRoute(false);
-        setMobileSnap('half');
-        if (calculated[0]) {
-          triggerFitBounds(calculated[0].bounds);
-        }
-      })
-      .catch((err: unknown) => {
-        if (controller.signal.aborted) return;
-        setRoutes([]);
-        setLoadingRoute(false);
-        const message =
-          err instanceof RoutingError
-            ? err.message
-            : 'Không thể tính toán lộ trình. Vui lòng thử lại.';
-        setRouteError(message);
-      });
-
-    return () => controller.abort();
-  }, [
-    navigationMode,
-    routeSignature,
-    resolvedWaypoints,
-    travelMode,
-    avoidHighways,
-    triggerFitBounds,
-  ]);
-
-  // Expressway toll booth analysis (seed immediately, then enrich with Overpass OSM toll booths)
-  useEffect(() => {
-    if (travelMode !== 'driving' || !activeRoute) {
-      setRouteTolls([]);
-      return;
-    }
-    const controller = new AbortController();
-    setRouteTolls(analyzeRouteTolls(activeRoute));
-
-    fetchRouteTolls(activeRoute, controller.signal)
-      .then((merged) => {
-        if (!controller.signal.aborted) {
-          setRouteTolls(merged);
-        }
-      })
-      .catch(() => {
-        // Keep seeded curated toll plazas on transient Overpass errors
-      });
-
-    return () => controller.abort();
-  }, [travelMode, activeRoute]);
-
-  // Reset O(1) route tracking hint when activeRoute changes
-  useEffect(() => {
-    navCoordHintRef.current = 0;
-  }, [activeRoute]);
-
-  // Debounced Overpass speed signs, traffic lights & cameras fetch when enabled OR viewing a route
-  const debouncedBounds = useDebounce(mapBounds, 500);
-  const isInRouteMode = (sidebarView === 'directions' || isNavigating) && activeRoute !== null;
-  const shouldLoadSpeedSigns = showSpeedSigns || showSpeedHud || isNavigating || isInRouteMode;
-
-  useEffect(() => {
-    if (!shouldLoadSpeedSigns || !debouncedBounds) {
-      if (!shouldLoadSpeedSigns) setSpeedSigns([]);
-      return;
-    }
-
-    const controller = new AbortController();
-    fetchSpeedSignsInBounds(debouncedBounds, controller.signal)
-      .then((signs) => {
-        if (!controller.signal.aborted) {
-          setSpeedSigns(signs);
-        }
-      })
-      .catch(() => {
-        // Silently ignore transient Overpass throttling
-      });
-
-    return () => controller.abort();
-  }, [shouldLoadSpeedSigns, debouncedBounds]);
-
-  // Live current road speed limit lookup when moving
-  useEffect(() => {
-    if (!shouldLoadSpeedSigns) {
-      setCurrentSpeedLimit(null);
-      return;
-    }
-    const targetPos: LatLng | null = activeLiveFix ?? userLocation ?? mapCenter;
-    if (!targetPos) return;
-
-    const last = lastSpeedLookupPosRef.current;
-    if (last && haversineDistance(last, targetPos) < 40) return;
-    lastSpeedLookupPosRef.current = targetPos;
-
-    const controller = new AbortController();
-    lookupRoadSpeedLimit(targetPos, speedSigns, travelMode, controller.signal)
-      .then((res) => {
-        if (!controller.signal.aborted && res) {
-          setCurrentSpeedLimit(res);
-        }
-      })
-      .catch(() => {});
-
-    return () => controller.abort();
-  }, [shouldLoadSpeedSigns, activeLiveFix, userLocation, mapCenter, speedSigns, travelMode]);
-
-  // Route simulation loop (lets user experience live speed, speed signs, split progress & voice right away)
-  useEffect(() => {
-    if (navigationMode !== 'simulate' || !activeRoute) {
-      setSimulatedFix(null);
-      simDistanceRef.current = 0;
-      return;
-    }
-
-    const baseMetersPerSec =
-      travelMode === 'walking' ? 2.2 : travelMode === 'cycling' ? 5.5 : 11.5; // ~41 km/h at 1x for motorbike/car
-    const tickMs = 250;
-
-    // Seed initial fix immediately
-    const initial = interpolateAlongRoute(activeRoute.coordinates, 0);
-    setSimulatedFix({
-      lat: initial.point.lat,
-      lng: initial.point.lng,
-      speedKmh: 0,
-      heading: initial.heading,
-      accuracy: 8,
-      timestamp: Date.now(),
-    });
-
-    const timer = window.setInterval(() => {
-      const mps = baseMetersPerSec * simSpeedMultiplier;
-      simDistanceRef.current += mps * (tickMs / 1000);
-      const step = interpolateAlongRoute(activeRoute.coordinates, simDistanceRef.current);
-      // Add slight natural speed fluctuation
-      const wave = 1 + 0.08 * Math.sin(simDistanceRef.current / 120);
-      const speedKmh = step.done ? 0 : mps * 3.6 * wave;
-
-      setSimulatedFix({
-        lat: step.point.lat,
-        lng: step.point.lng,
-        speedKmh,
-        heading: step.heading,
-        accuracy: 8,
-        timestamp: Date.now(),
-      });
-
-      if (step.done) {
-        window.clearInterval(timer);
-      }
-    }, tickMs);
-
-    return () => window.clearInterval(timer);
-  }, [navigationMode, activeRoute, travelMode, simSpeedMultiplier]);
-
-  // Compute live navigation progress on route using O(1) cached local window hint
-  const navProgress = useMemo(() => {
-    if (navigationMode === 'off' || !activeRoute || !activeLiveFix) return null;
-    const res = trackPositionOnRoute(activeLiveFix, activeRoute, navCoordHintRef.current);
-    navCoordHintRef.current = res.nearestCoordIndex;
-    return res;
-  }, [navigationMode, activeRoute, activeLiveFix]);
-
-  const currentNavStep =
-    activeRoute && navProgress ? activeRoute.steps[navProgress.currentStepIndex] ?? null : null;
-  const nextNavStep =
-    activeRoute && navProgress
-      ? activeRoute.steps[navProgress.currentStepIndex + 1] ?? null
-      : null;
-
-  const allSpeedSigns = useMemo(() => {
-    if (customCameras.length === 0) return speedSigns;
-    const filteredCustom = debouncedBounds
-      ? customCameras.filter(
-          (cam) =>
-            cam.lat >= debouncedBounds.south &&
-            cam.lat <= debouncedBounds.north &&
-            cam.lng >= debouncedBounds.west &&
-            cam.lng <= debouncedBounds.east,
-        )
-      : customCameras;
-    return filteredCustom.length > 0 ? [...speedSigns, ...filteredCustom] : speedSigns;
-  }, [speedSigns, customCameras, debouncedBounds]);
-
-  // Show ONLY alerts on the active route corridor during directions/navigation (stable ref avoids marker reconciliation churn)
-  const visibleSpeedSigns = useMemo(() => {
-    const raw =
-      isInRouteMode && activeRoute
-        ? filterSignsAlongRoute(allSpeedSigns, activeRoute, {
-            fromCoordIndex: isNavigating ? (navProgress?.nearestCoordIndex ?? 0) : 0,
-          })
-        : allSpeedSigns;
-    const sig = raw.map((s) => s.id).join(',');
-    if (sig === lastVisibleSignsRef.current.sig) {
-      return lastVisibleSignsRef.current.items;
-    }
-    lastVisibleSignsRef.current = { sig, items: raw };
-    return raw;
-  }, [isInRouteMode, activeRoute, allSpeedSigns, isNavigating, navProgress?.nearestCoordIndex]);
-
-  // Show toll booths ahead during live nav, all route tolls while browsing (stable ref)
-  const visibleTollBooths = useMemo(() => {
-    const raw =
-      travelMode !== 'driving'
-        ? []
-        : isNavigating
-          ? routeTolls.filter((b) => b.coordIndex >= (navProgress?.nearestCoordIndex ?? 0) - 2)
-          : routeTolls;
-    const sig = raw.map((b) => `${b.id}:${b.feeVnd ?? 'na'}:${b.boothRole}`).join(',');
-    if (sig === lastVisibleTollsRef.current.sig) {
-      return lastVisibleTollsRef.current.items;
-    }
-    lastVisibleTollsRef.current = { sig, items: raw };
-    return raw;
-  }, [travelMode, isNavigating, routeTolls, navProgress?.nearestCoordIndex]);
-
-  // Voice & toast alert when approaching an enforcement camera within 250m during navigation
-  useEffect(() => {
-    if (!isNavigating || !activeLiveFix || visibleSpeedSigns.length === 0) return;
-
-    for (const sign of visibleSpeedSigns) {
-      if (sign.kind !== 'camera' || alertedCamerasRef.current.has(sign.id)) continue;
-      const dist = haversineDistance(activeLiveFix, sign);
-      if (dist <= 250) {
-        alertedCamerasRef.current.add(sign.id);
-        const label = sign.cameraNote || 'camera phạt nguội';
-        const limitText = sign.speedLimit ? ` (${sign.speedLimit} km/h)` : '';
-        addToast('warning', `Sắp đến ${label}${limitText} cách ${formatDistance(dist)}.`);
-        if (voiceEnabled && !alertMuted) {
-          speakVietnamese(
-            `Phía trước ${Math.round(dist)} mét có ${label}${sign.speedLimit ? `, giới hạn ${sign.speedLimit} ki lô mét trên giờ` : ''}.`,
-          );
-        }
-      }
-    }
-  }, [isNavigating, activeLiveFix, visibleSpeedSigns, voiceEnabled, alertMuted, addToast]);
-
-  // Voice & toast alert when approaching a toll booth within 600m during navigation
-  useEffect(() => {
-    if (
-      !isNavigating ||
-      travelMode !== 'driving' ||
-      !activeLiveFix ||
-      visibleTollBooths.length === 0
-    ) {
-      return;
-    }
-
-    for (const booth of visibleTollBooths) {
-      if (alertedTollsRef.current.has(booth.id)) continue;
-      const dist = haversineDistance(activeLiveFix, booth);
-      if (dist <= 600) {
-        alertedTollsRef.current.add(booth.id);
-        const feeText =
-          booth.boothRole === 'entry'
-            ? 'trạm vào ETC'
-            : booth.feeVnd !== null
-              ? `phí dự kiến khoảng ${formatVnd(booth.feeVnd)}`
-              : 'thu phí ETC';
-        addToast('info', `Sắp đến ${booth.name} cách ${formatDistance(dist)} — ${feeText}.`);
-        if (voiceEnabled && !alertMuted) {
-          speakVietnamese(
-            booth.boothRole === 'entry'
-              ? `Phía trước ${Math.round(dist)} mét là ${booth.name}, trạm vào thu phí tự động.`
-              : booth.feeVnd !== null
-                ? `Phía trước ${Math.round(dist)} mét là ${booth.name}, phí dự kiến khoảng ${booth.feeVnd.toLocaleString('vi-VN')} đồng.`
-                : `Phía trước ${Math.round(dist)} mét là ${booth.name}.`,
-          );
-        }
-      }
-    }
-  }, [isNavigating, travelMode, activeLiveFix, visibleTollBooths, voiceEnabled, alertMuted, addToast]);
-
-  // Voice turn-by-turn announcements (vi-VN)
-  useEffect(() => {
-    if (!isNavigating || !voiceEnabled || !navProgress || !currentNavStep) return;
-
-    if (navProgress.isArrived && !arrivedAnnouncedRef.current) {
-      arrivedAnnouncedRef.current = true;
-      speakVietnamese('Bạn đã đến nơi. Chúc bạn thượng lộ bình an.');
-      return;
-    }
-
-    const dist = navProgress.distanceToNextStep;
-    const farKey = `${currentNavStep.id}_far`;
-    const nearKey = `${currentNavStep.id}_near`;
-
-    if (dist <= 260 && dist > 85 && !spokenKeysRef.current.has(farKey)) {
-      spokenKeysRef.current.add(farKey);
-      speakVietnamese(`Sau ${formatDistance(dist)}, ${currentNavStep.instruction}`);
-    } else if (dist <= 75 && dist >= 8 && !spokenKeysRef.current.has(nearKey)) {
-      spokenKeysRef.current.add(nearKey);
-      speakVietnamese(currentNavStep.instruction);
-    }
-  }, [isNavigating, voiceEnabled, navProgress, currentNavStep]);
-
-  // Privacy-safe off-route deviation logging (no coordinates stored)
-  useEffect(() => {
-    if (!navProgress?.isOffRoute) {
-      loggedCurrentOffRouteRef.current = false;
-      return;
-    }
-    if (
-      navigationMode !== 'gps' ||
-      !deviationLogEnabled ||
-      !activeLiveFix ||
-      (activeLiveFix.accuracy ?? 0) > 50 ||
-      loggedCurrentOffRouteRef.current
-    ) {
-      return;
-    }
-    loggedCurrentOffRouteRef.current = true;
-    const entry: DeviationEntry = {
-      time: activeLiveFix.timestamp,
-      mode: travelMode,
-      provider: activeRoute?.provider,
-      distanceMeters: Math.round(navProgress.distanceFromRoute),
-      accuracyMeters: activeLiveFix.accuracy,
-    };
-    setDeviations((prev) => [entry, ...prev].slice(0, 100));
-  }, [
-    navigationMode,
-    navProgress?.isOffRoute,
-    navProgress?.distanceFromRoute,
-    deviationLogEnabled,
-    activeLiveFix,
-    travelMode,
-    activeRoute?.provider,
-    setDeviations,
-  ]);
-
-  // Abort any in-flight reroute on unmount
-  useEffect(() => {
-    return () => {
-      rerouteAbortRef.current?.abort();
-    };
-  }, []);
-
-  // Automatic off-route re-routing in live GPS mode
-  useEffect(() => {
-    if (
-      navigationMode !== 'gps' ||
-      !navProgress?.isOffRoute ||
-      !activeLiveFix ||
-      (activeLiveFix.accuracy ?? 0) > 50 ||
-      rerouting ||
-      resolvedWaypoints.length < 2
-    ) {
-      return;
-    }
-    const now = Date.now();
-    if (now - lastRerouteAtRef.current < 10000) return;
-
-    const nextLegOffset = rerouteLegOffsetRef.current + (currentNavStep?.legIndex ?? 0);
-    const remaining = resolvedWaypoints.slice(nextLegOffset + 1);
-    if (remaining.length === 0) return;
-
-    lastRerouteAtRef.current = now;
-    rerouteAbortRef.current?.abort();
-    const controller = new AbortController();
-    rerouteAbortRef.current = controller;
-    setRerouting(true);
-    addToast('info', 'Bạn đã đi lệch lộ trình — đang tính lại đường mới...');
-    if (voiceEnabled) speakVietnamese('Đang tính lại lộ trình.');
-
-    calculateRoutes(
-      [
-        { lat: activeLiveFix.lat, lng: activeLiveFix.lng },
-        ...remaining.map((w) => ({ lat: w.place.lat, lng: w.place.lng })),
-      ],
-      travelMode,
-      controller.signal,
-      { avoidHighways: travelMode === 'driving' && avoidHighways },
-    )
-      .then((nextRoutes) => {
-        if (controller.signal.aborted) return;
-        if (travelMode === 'driving' && avoidHighways && !nextRoutes[0]?.avoidsHighway) {
-          addToast('warning', 'Chưa tìm được tuyến mới tránh cao tốc. Đang giữ lộ trình cũ.');
-          return;
-        }
-        if (nextRoutes.length > 0) {
-          if (travelMode === 'driving' && nextRoutes[0].provider === 'OSRM') {
-            addToast('warning', 'Đã chuyển sang tuyến dự phòng OSRM.');
-          }
-          rerouteLegOffsetRef.current = nextLegOffset;
-          setRoutes(nextRoutes);
-          setSelectedRouteIndex(0);
-          spokenKeysRef.current.clear();
-          alertedCamerasRef.current.clear();
-          alertedTollsRef.current.clear();
-          navCoordHintRef.current = 0;
-          arrivedAnnouncedRef.current = false;
-        }
-      })
-      .catch(() => {
-        if (controller.signal.aborted) return;
-        addToast('warning', 'Chưa thể tính lại đường. Đang giữ lộ trình cũ.');
-      })
-      .finally(() => {
-        if (rerouteAbortRef.current === controller) {
-          rerouteAbortRef.current = null;
-          setRerouting(false);
-        }
-      });
-  }, [
-    navigationMode,
-    navProgress?.isOffRoute,
-    activeLiveFix,
-    rerouting,
-    resolvedWaypoints,
-    currentNavStep?.legIndex,
-    travelMode,
-    avoidHighways,
-    voiceEnabled,
-    addToast,
-  ]);
-
-  // Warn if no Vietnamese TTS voice is installed while voice guidance is active
-  useEffect(() => {
-    if (!voiceEnabled || !isNavigating) return;
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    const timer = window.setTimeout(() => {
-      const voices = window.speechSynthesis.getVoices();
-      const hasVi = voices.some((v) => /^vi($|[-_])/i.test(v.lang));
-      if (!hasVi) {
-        addToast(
-          'warning',
-          'Chưa tìm thấy giọng tiếng Việt. Hãy xem hướng dẫn trên màn hình hoặc cài giọng Việt trên máy.',
-        );
-      }
-    }, 1500);
-    return () => window.clearTimeout(timer);
-  }, [voiceEnabled, isNavigating, addToast]);
-
-  // Screen Wake Lock during navigation (re-acquires when returning to foreground)
-  useEffect(() => {
-    if (!isNavigating) {
-      if (wakeLockRef.current) {
-        void wakeLockRef.current.release().catch(() => {});
-        wakeLockRef.current = null;
-      }
-      return;
-    }
-    const nav = navigator as Navigator & {
-      wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
-    };
-    const requestWakeLock = () => {
-      if (!nav.wakeLock || document.hidden) return;
-      nav.wakeLock
-        .request('screen')
-        .then((lock) => {
-          wakeLockRef.current = lock;
-        })
-        .catch(() => {});
-    };
-    requestWakeLock();
-    const onVisibilityChange = () => {
-      if (!document.hidden) requestWakeLock();
-    };
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    return () => {
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-      if (wakeLockRef.current) {
-        void wakeLockRef.current.release().catch(() => {});
-        wakeLockRef.current = null;
-      }
-    };
-  }, [isNavigating]);
-
-  // Sync URL state (skip replaceState while actively navigating to avoid main-thread stalls)
-  useEffect(() => {
-    if (isNavigating) return;
-    const urlState = {
-      lat: mapCenter.lat,
-      lng: mapCenter.lng,
-      zoom: mapZoom,
-      layer: activeLayer,
-      selectedPlace: sidebarView === 'place' && selectedPlace ? selectedPlace : undefined,
-      directions:
-        sidebarView === 'directions' && resolvedWaypoints.length >= 2
-          ? {
-              mode: travelMode,
-              avoidHighways: travelMode === 'driving' && avoidHighways ? true : undefined,
-              waypoints: resolvedWaypoints.map((w) => ({
-                lat: w.place.lat,
-                lng: w.place.lng,
-                name: w.place.name,
-              })),
-            }
-          : undefined,
-    };
-    syncUrlState(urlState);
-  }, [
-    isNavigating,
-    mapCenter,
-    mapZoom,
-    activeLayer,
-    sidebarView,
-    selectedPlace,
-    resolvedWaypoints,
-    travelMode,
-    avoidHighways,
-  ]);
-
-  // Global keyboard shortcuts ('/' focuses search, 'Escape' closes overlays)
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      const isTyping =
-        target &&
-        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
-
-      if (e.key === '/' && !isTyping && !isNavigating) {
-        e.preventDefault();
-        document.getElementById('map-search-input')?.focus();
-      } else if (e.key === 'Escape') {
-        setContextMenu(null);
-        setMapPickTarget(null);
-        setQuickInspectPlace(null);
-        if (measurePoints.length > 0) setMeasurePoints([]);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isNavigating, measurePoints.length]);
-
   const handleSelectPlace = useCallback(
     (place: Place) => {
       setSelectedPlace(place);
       setQuickInspectPlace(null);
       setSearchQuery(place.name);
       setWaypoints(createDefaultWaypoints());
-      setRoutes([]);
-      setActiveStep(null);
+      routing.setRoutes([]);
+      routing.setActiveStep(null);
       setMapPickTarget(null);
       setSidebarView('place');
       setSidebarCollapsed(false);
@@ -994,7 +627,7 @@ export default function App() {
       addToHistory(place);
       triggerFlyTo(place.lat, place.lng, 16);
     },
-    [addToHistory, triggerFlyTo],
+    [addToHistory, triggerFlyTo, routing],
   );
 
   const handleSelectCategory = useCallback(
@@ -1063,30 +696,58 @@ export default function App() {
     [],
   );
 
+  const handleAddCorridorStop = useCallback(
+    (place: Place) => {
+      setWaypoints((prev) => {
+        if (prev.length >= 8) {
+          addToast('warning', 'Đã đạt tối đa 8 điểm dừng trên một lộ trình.');
+          return prev;
+        }
+        const next = [...prev];
+        const insertIdx = Math.max(1, next.length - 1);
+        next.splice(insertIdx, 0, {
+          id: generateId('wp'),
+          label: place.name,
+          place,
+        });
+        return next;
+      });
+      routing.clearCorridor();
+      addToast('success', `Đã thêm điểm dừng "${place.name}".`);
+    },
+    [routing, addToast],
+  );
+
   const handleDirectionsFromCoords = useCallback(
     (lat: number, lng: number) => {
-      const placeholder: Place = {
-        id: `pt_${lat.toFixed(6)}_${lng.toFixed(6)}`,
-        name: formatCoords(lat, lng, 5),
-        address: formatCoords(lat, lng),
-        lat,
-        lng,
-      };
-      openDirectionsWithPoint('origin', placeholder, { lat, lng });
+      openDirectionsWithPoint(
+        'origin',
+        {
+          id: `pt_${lat.toFixed(6)}_${lng.toFixed(6)}`,
+          name: formatCoords(lat, lng, 5),
+          address: formatCoords(lat, lng),
+          lat,
+          lng,
+        },
+        { lat, lng },
+      );
     },
     [openDirectionsWithPoint],
   );
 
   const handleDirectionsToCoords = useCallback(
     (lat: number, lng: number) => {
-      const placeholder: Place = {
-        id: `pt_${lat.toFixed(6)}_${lng.toFixed(6)}`,
-        name: formatCoords(lat, lng, 5),
-        address: formatCoords(lat, lng),
-        lat,
-        lng,
-      };
-      openDirectionsWithPoint('destination', placeholder, { lat, lng });
+      openDirectionsWithPoint(
+        'destination',
+        {
+          id: `pt_${lat.toFixed(6)}_${lng.toFixed(6)}`,
+          name: formatCoords(lat, lng, 5),
+          address: formatCoords(lat, lng),
+          lat,
+          lng,
+        },
+        { lat, lng },
+      );
     },
     [openDirectionsWithPoint],
   );
@@ -1104,8 +765,8 @@ export default function App() {
       setSelectedPlace(tempPlace);
       setQuickInspectPlace(null);
       setWaypoints(createDefaultWaypoints());
-      setRoutes([]);
-      setActiveStep(null);
+      routing.setRoutes([]);
+      routing.setActiveStep(null);
       setSidebarView('place');
       setSidebarCollapsed(false);
       setMobileSnap('half');
@@ -1118,25 +779,25 @@ export default function App() {
         setSearchQuery(resolved.name);
         addToHistory(resolved);
       } catch (err: unknown) {
-        const fallbackPlace: Place = {
+        setSelectedPlace({
           id: `coord_${lat.toFixed(6)}_${lng.toFixed(6)}`,
           name: `Vị trí (${formatCoords(lat, lng, 5)})`,
           address: `Tọa độ ${formatCoords(lat, lng)}`,
           lat,
           lng,
           category: 'Tọa độ',
-        };
-        setSelectedPlace(fallbackPlace);
-        if (err instanceof GeocodingError) {
-          addToast('warning', err.message);
-        } else {
-          addToast('warning', 'Không tìm thấy địa chỉ chi tiết cho tọa độ này.');
-        }
+        });
+        addToast(
+          'warning',
+          err instanceof GeocodingError
+            ? err.message
+            : 'Không tìm thấy địa chỉ chi tiết cho tọa độ này.',
+        );
       } finally {
         setLoadingReversePlace(false);
       }
     },
-    [mapZoom, triggerFlyTo, addToHistory, addToast],
+    [mapZoom, triggerFlyTo, addToHistory, addToast, routing],
   );
 
   const handleDragWaypoint = useCallback((waypointId: string, latlng: LatLng) => {
@@ -1177,13 +838,14 @@ export default function App() {
   );
 
   const handleLocateMe = useCallback(async () => {
+    unlockAudio();
     try {
       const pos = await locate();
       setLocationPromptDismissed(true);
       triggerFlyTo(pos.lat, pos.lng, 16);
       lastFollowRef.current = null;
       setFollowMe(true);
-      setAutoFollow(true);
+      nav.setAutoFollow(true);
       addToast('success', 'Đã định vị vị trí hiện tại của bạn.');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Không thể truy cập vị trí GPS của bạn.';
@@ -1192,7 +854,7 @@ export default function App() {
       }
       addToast('error', msg);
     }
-  }, [locate, permissionState, triggerFlyTo, addToast]);
+  }, [locate, permissionState, triggerFlyTo, nav, addToast]);
 
   const handleUseCurrentLocationForWaypoint = useCallback(
     async (waypointId: string) => {
@@ -1223,7 +885,6 @@ export default function App() {
     (latlng: LatLng, source: 'click' | 'hold' = 'click') => {
       setContextMenu(null);
 
-      // Priority 1: Picking a waypoint on map
       if (mapPickTarget) {
         const targetId = mapPickTarget.waypointId;
         const coordLabel = formatCoords(latlng.lat, latlng.lng, 5);
@@ -1248,14 +909,12 @@ export default function App() {
         return;
       }
 
-      // Priority 2: Distance measurement active
       if (measurePoints.length > 0) {
         setMeasurePoints((prev) => [...prev, latlng]);
         return;
       }
 
-      // Priority 3: Quick inspect card on long-press empty map; plain click dismisses it
-      if (navigationMode === 'off') {
+      if (nav.navigationMode === 'off') {
         if (source !== 'hold') {
           setQuickInspectPlace(null);
           return;
@@ -1285,7 +944,7 @@ export default function App() {
           .finally(() => setLoadingQuickInspect(false));
       }
     },
-    [mapPickTarget, measurePoints.length, navigationMode],
+    [mapPickTarget, measurePoints.length, nav.navigationMode],
   );
 
   const handleCopyCoords = useCallback(
@@ -1315,31 +974,17 @@ export default function App() {
     [activeLayer, addToast],
   );
 
-  const currentRouteQuery = useMemo(() => {
-    if (resolvedWaypoints.length < 2) return '';
-    return buildUrlQuery({
-      directions: {
-        mode: travelMode,
-        avoidHighways: travelMode === 'driving' && avoidHighways ? true : undefined,
-        waypoints: resolvedWaypoints.map((w) => ({
-          lat: w.place.lat,
-          lng: w.place.lng,
-          name: w.place.name,
-        })),
-      },
-    });
-  }, [resolvedWaypoints, travelMode, avoidHighways]);
-
-  const isCurrentRouteSaved = Boolean(currentRouteQuery && savedRoutes.includes(currentRouteQuery));
+  const isCurrentRouteSaved = Boolean(
+    routing.currentRouteQuery && savedRoutes.includes(routing.currentRouteQuery),
+  );
 
   const handleToggleSavedRoute = useCallback(() => {
-    if (!currentRouteQuery) return;
+    const q = routing.currentRouteQuery;
+    if (!q) return;
     setSavedRoutes((prev) =>
-      prev.includes(currentRouteQuery)
-        ? prev.filter((item) => item !== currentRouteQuery)
-        : [currentRouteQuery, ...prev].slice(0, 30),
+      prev.includes(q) ? prev.filter((item) => item !== q) : [q, ...prev].slice(0, 30),
     );
-  }, [currentRouteQuery, setSavedRoutes]);
+  }, [routing.currentRouteQuery, setSavedRoutes]);
 
   const handleShareRoute = useCallback(async () => {
     if (resolvedWaypoints.length < 2) return;
@@ -1394,75 +1039,33 @@ export default function App() {
     });
   }, [requestCompassPermission, addToast]);
 
-  const handleStartNavigation = useCallback(
-    (mode: 'gps' | 'simulate') => {
-      if (!activeRoute) return;
-      requestCompassPermission();
-      rerouteLegOffsetRef.current = 0;
-      loggedCurrentOffRouteRef.current = false;
-      spokenKeysRef.current.clear();
-      alertedCamerasRef.current.clear();
-      alertedTollsRef.current.clear();
-      navCoordHintRef.current = 0;
-      arrivedAnnouncedRef.current = false;
-      simDistanceRef.current = 0;
-      lastSpeedLookupPosRef.current = null;
-      setQuickInspectPlace(null);
-      setMeasurePoints([]);
-      setAutoFollow(true);
-      setFollowHeading(true);
-      if (use3D && cameraPerspective === '2d') {
-        setCameraPerspective('3d-third');
-      }
-      setNavigationMode(mode);
-      if (mode === 'gps') {
-        addToast('success', 'Đã bật định vị tuyến đường liên tục.');
-      } else {
-        addToast('info', 'Đang chạy mô phỏng. Bạn có thể đổi tốc độ 1x/2x/3x và góc nhìn trong mục Lớp bản đồ.');
-      }
-      if (voiceEnabled && activeRoute.steps[0]) {
-        speakVietnamese(`Bắt đầu dẫn đường. ${activeRoute.steps[0].instruction}`);
-      }
+  const handleOpenReportModal = useCallback(
+    (coords?: LatLng) => {
+      setReportLocation(coords ?? activeLiveFix ?? displayUserLocation ?? mapCenter);
+      setReportModalOpen(true);
     },
-    [activeRoute, requestCompassPermission, use3D, cameraPerspective, voiceEnabled, addToast],
+    [activeLiveFix, displayUserLocation, mapCenter],
   );
-
-  const handleExitNavigation = useCallback(() => {
-    rerouteAbortRef.current?.abort();
-    rerouteLegOffsetRef.current = 0;
-    loggedCurrentOffRouteRef.current = false;
-    setNavigationMode('off');
-    setSimulatedFix(null);
-    setRerouting(false);
-    setAutoFollow(true);
-    setCameraPerspective('2d');
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
-    }
-    if (activeRoute) {
-      triggerFitBounds(activeRoute.bounds);
-    }
-  }, [activeRoute, triggerFitBounds]);
 
   const handleSelectRoute = useCallback(
     (index: number) => {
-      setSelectedRouteIndex(index);
-      setActiveStep(null);
-      const chosen = routes[index];
+      routing.setSelectedRouteIndex(index);
+      routing.setActiveStep(null);
+      const chosen = routing.routes[index];
       if (chosen) triggerFitBounds(chosen.bounds);
     },
-    [routes, triggerFitBounds],
+    [routing, triggerFitBounds],
   );
 
   const handleSelectStep = useCallback(
     (step: RouteStep) => {
-      setActiveStep(step);
+      routing.setActiveStep(step);
       triggerFlyTo(step.location.lat, step.location.lng, 17);
       if (window.innerWidth < 768) {
         setMobileSnap('peek');
       }
     },
-    [triggerFlyTo],
+    [routing, triggerFlyTo],
   );
 
   const handleMapMoveEnd = useCallback((center: LatLng, zoom: number, bounds: MapBounds) => {
@@ -1471,43 +1074,21 @@ export default function App() {
     setMapBounds(bounds);
   }, []);
 
-  const handleToggleVoice = useCallback(() => setVoiceEnabled((v) => !v), [setVoiceEnabled]);
-  const handleRecenter = useCallback(() => setAutoFollow(true), []);
-  const handleCycleSimSpeed = useCallback(
-    () => setSimSpeedMultiplier((m) => (m >= 3 ? 1 : m + 1)),
-    [],
-  );
-  const handleToggleAlertMute = useCallback(() => setAlertMuted((m) => !m), [setAlertMuted]);
+  const handleToggleVoice = useCallback(() => {
+    unlockAudio();
+    setVoiceEnabled((v) => !v);
+  }, [setVoiceEnabled]);
+  const handleToggleAlertMute = useCallback(() => {
+    unlockAudio();
+    setAlertMuted((m) => !m);
+  }, [setAlertMuted]);
+  const handleRecenter = useCallback(() => nav.setAutoFollow(true), [nav]);
   const handleCloseSpeedHud = useCallback(() => setShowSpeedHud(false), []);
   const handleToggleSpeedHud = useCallback(() => setShowSpeedHud((v) => !v), []);
-  const [panNonce, setPanNonce] = useState(0);
-
-  // Free-roam follow: keep the map centered on the moving GPS dot (outside navigation).
-  useEffect(() => {
-    if (!followMe || isNavigating || !autoFollow || !gpsLiveFix) return;
-    const last = lastFollowRef.current;
-    const now = Date.now();
-    if (last) {
-      const moved = haversineDistance(last, gpsLiveFix);
-      if (now - last.at < 1200 || moved < 3) return;
-    }
-    lastFollowRef.current = { lat: gpsLiveFix.lat, lng: gpsLiveFix.lng, at: now };
-    setFlyTarget({ lat: gpsLiveFix.lat, lng: gpsLiveFix.lng, zoom: mapZoom, ts: now });
-  }, [followMe, isNavigating, autoFollow, gpsLiveFix, mapZoom]);
   const handleUserManualPan = useCallback(() => {
-    setAutoFollow(false);
+    nav.setAutoFollow(false);
     setPanNonce((n) => n + 1);
-  }, []);
-
-  // After the user browses away from the vehicle, jump back after ~30s of inactivity.
-  useEffect(() => {
-    if (!(isNavigating || followMe) || autoFollow) return;
-    const timer = window.setTimeout(() => {
-      lastFollowRef.current = null;
-      setAutoFollow(true);
-    }, 30_000);
-    return () => window.clearTimeout(timer);
-  }, [isNavigating, followMe, autoFollow, panNonce]);
+  }, [nav]);
   const handleCancelMapPick = useCallback(() => setMapPickTarget(null), []);
   const handleToggleAvoidHighways = useCallback(() => setAvoidHighways((v) => !v), []);
   const handleSelectTollBooth = useCallback(
@@ -1601,12 +1182,24 @@ export default function App() {
           waypoints={waypoints}
           travelMode={travelMode}
           avoidHighways={avoidHighways}
-          tollBooths={visibleTollBooths}
-          routes={routes}
-          selectedRouteIndex={selectedRouteIndex}
-          activeStepId={activeStep?.id ?? null}
-          loadingRoute={loadingRoute}
-          routeError={routeError}
+          tollBooths={nav.visibleTollBooths}
+          vehicleTollGroup={routing.vehicleTollGroup}
+          onChangeVehicleTollGroup={routing.setVehicleTollGroup}
+          communityReports={community.reports}
+          corridorCategory={routing.corridorCategory}
+          corridorPois={routing.corridorPois}
+          loadingCorridorPois={routing.loadingCorridorPois}
+          onSearchCorridor={(cat) => void routing.searchCorridor(cat)}
+          onAddCorridorStop={handleAddCorridorStop}
+          offlineSaved={routing.isCurrentRouteOffline}
+          downloadingOffline={routing.downloadingOffline}
+          offlineProgress={routing.offlineProgress}
+          onDownloadOffline={() => void routing.downloadCurrentRouteOffline(nav.visibleSpeedSigns)}
+          routes={routing.routes}
+          selectedRouteIndex={routing.selectedRouteIndex}
+          activeStepId={routing.activeStep?.id ?? null}
+          loadingRoute={routing.loadingRoute}
+          routeError={routing.routeError}
           mapCenter={mapCenter}
           mapBounds={mapBounds}
           favorites={favorites}
@@ -1617,8 +1210,9 @@ export default function App() {
             setSidebarView(selectedPlace ? 'place' : 'search');
             setSidebarCollapsed(false);
             setWaypoints(createDefaultWaypoints());
-            setRoutes([]);
-            setActiveStep(null);
+            routing.setRoutes([]);
+            routing.setActiveStep(null);
+            routing.clearCorridor();
             setMapPickTarget(null);
           }}
           onChangeMode={setTravelMode}
@@ -1645,20 +1239,15 @@ export default function App() {
               addWaypointStop(prev, { id: generateId('wp'), label: '', place: null }, 8),
             );
           }}
-          onRemoveWaypoint={(id) =>
-            setWaypoints((prev) => removeWaypointAt(prev, id))
-          }
+          onRemoveWaypoint={(id) => setWaypoints((prev) => removeWaypointAt(prev, id))}
           onSelectRoute={handleSelectRoute}
           onSelectStep={handleSelectStep}
-          onStartNavigation={() => handleStartNavigation('gps')}
-          onStartSimulation={() => handleStartNavigation('simulate')}
+          onStartNavigation={() => nav.startNavigation('gps')}
+          onStartSimulation={() => nav.startNavigation('simulate')}
           routeSaved={isCurrentRouteSaved}
           onToggleSavedRoute={handleToggleSavedRoute}
           onShareRoute={handleShareRoute}
-          onRetryRoute={() => {
-            forceRouteRefreshRef.current = true;
-            setRouteRetryToken((n) => n + 1);
-          }}
+          onRetryRoute={routing.retryRoute}
           onNotifyError={(msg) => addToast('error', msg)}
           isDark={isDark}
         />
@@ -1668,19 +1257,39 @@ export default function App() {
     if (sidebarView === 'saved') {
       return (
         <SavedPlacesPanel
+          cloudAccount={{
+            signedIn: Boolean(community.user),
+            displayName: community.user?.displayName ?? null,
+            syncing: community.syncingLibrary,
+            fallbackUrl: community.authFallbackUrl,
+            onSignIn: () => void community.signIn(),
+            onSignOut: () => void community.signOut(),
+            onSyncNow: () => void community.syncLibraryNow(),
+          }}
           travelData={{
             cameraCount: customCameras.length,
             onCameras: (cams) => {
               setCustomCameras(cams);
               if (cams.length) setShowSpeedSigns(true);
             },
+            showVnCuratedCameras,
+            onToggleVnCuratedCameras: setShowVnCuratedCameras,
+            tomtomApiKey,
+            onTomTomApiKeyChange: setTomTomApiKey,
+            showTrafficOverlay,
+            onToggleTrafficOverlay: setShowTrafficOverlay,
+            offlinePacks: routing.offlineRoutePacks,
+            onRefreshOfflinePacks: () => void routing.refreshOfflinePacks(),
             logEnabled: deviationLogEnabled,
             onLogEnabled: setDeviationLogEnabled,
             deviations,
             onClearLog: () => setDeviations([]),
           }}
           savedRoutes={savedRoutes}
-          onRemoveRoute={(q) => setSavedRoutes((prev) => prev.filter((item) => item !== q))}
+          onRemoveRoute={(q) => {
+            setSavedRoutes((prev) => prev.filter((item) => item !== q));
+            void routing.removeOfflinePack(q);
+          }}
           favorites={favorites}
           history={history}
           onSelectPlace={handleSelectPlace}
@@ -1712,50 +1321,15 @@ export default function App() {
     !userLocation &&
     !locationPromptDismissed &&
     (permissionState === 'prompt' || permissionState === 'denied');
-
   const roundedSpeedKmh = Math.round(activeLiveFix?.speedKmh ?? 0);
 
-  const leafletFallback = (
-    <MapView
-      initialCenter={mapCenter}
-      initialZoom={mapZoom}
-      activeLayer={activeLayer}
-      showSatelliteLabels={showSatelliteLabels}
-      showSpeedSigns={showSpeedSigns}
-      showSpeedHud={showSpeedHud}
-      selectedPlace={selectedPlace}
-      quickInspectPlace={quickInspectPlace}
-      categoryPlaces={categoryPlaces}
-      categoryColor={activeCategory?.color ?? '#2563eb'}
-      waypoints={waypoints}
-      routes={routes}
-      selectedRouteIndex={selectedRouteIndex}
-      activeStep={activeStep}
-      userLocation={displayUserLocation}
-      userAccuracy={userAccuracy}
-      liveFix={activeLiveFix}
-      navigationMode={navigationMode}
-      navProgress={navProgress}
-      autoFollow={autoFollow}
-      speedSigns={visibleSpeedSigns}
-      tollBooths={visibleTollBooths}
-      measurePoints={measurePoints}
-      locatingGps={locatingGps}
-      flyTarget={flyTarget}
-      fitBoundsTarget={fitBoundsTarget}
-      sidebarOpen={hasOpenPanel && !isSidebarCollapsed}
-      mapPickTarget={mapPickTarget}
-      onMapMoveEnd={handleMapMoveEnd}
-      onContextMenu={setContextMenu}
-      onMapClick={handleMapClick}
-      onSelectRoute={handleSelectRoute}
-      onSelectCategoryPlace={handleSelectPlace}
-      onDragWaypoint={handleDragWaypoint}
-      onLocateMe={handleLocateMe}
-      onToggleSpeedHud={handleToggleSpeedHud}
-      onUserManualPan={handleUserManualPan}
-      onCancelMapPick={handleCancelMapPick}
-    />
+  const mapFallbackNode = (
+    <div
+      className="grid h-full place-items-center bg-slate-100 text-sm text-slate-600 dark:bg-slate-900 dark:text-slate-200"
+      role="status"
+    >
+      Đang tải bản đồ…
+    </div>
   );
 
   const layerSwitcherNode = (
@@ -1766,12 +1340,69 @@ export default function App() {
       activeLayer={activeLayer}
       showSatelliteLabels={showSatelliteLabels}
       showSpeedSigns={showSpeedSigns}
+      showCommunityReports={showCommunityReports}
+      onToggleCommunityReports={() => setShowCommunityReports((v) => !v)}
+      hasTomTomKey={tomtomApiKey.trim().length > 0}
+      showTrafficOverlay={showTrafficOverlay}
+      onToggleTrafficOverlay={() => setShowTrafficOverlay((v) => !v)}
       onRestore3D={useBasicMap && webglSupported ? () => setUseBasicMap(false) : undefined}
       onChangeLayer={setActiveLayer}
       onToggleSatelliteLabels={() => setShowSatelliteLabels((v) => !v)}
       onToggleSpeedSigns={() => setShowSpeedSigns((v) => !v)}
     />
   );
+
+  const sharedMapProps = {
+    initialCenter: mapCenter,
+    initialZoom: mapZoom,
+    activeLayer,
+    showSatelliteLabels,
+    showSpeedSigns,
+    showSpeedHud,
+    selectedPlace,
+    quickInspectPlace,
+    categoryPlaces,
+    categoryColor: activeCategory?.color ?? '#2563eb',
+    waypoints,
+    routes: routing.routes,
+    selectedRouteIndex: routing.selectedRouteIndex,
+    activeStep: routing.activeStep,
+    userLocation: displayUserLocation,
+    userAccuracy,
+    liveFix: activeLiveFix,
+    navigationMode: nav.navigationMode,
+    navProgress: nav.navProgress,
+    autoFollow: nav.autoFollow,
+    speedSigns: nav.visibleSpeedSigns,
+    tollBooths: nav.visibleTollBooths,
+    communityReports: community.reports,
+    showCommunityReports,
+    corridorPois: routing.corridorPois,
+    tomtomApiKey,
+    showTrafficOverlay,
+    currentUserUid: community.user?.uid ?? null,
+    measurePoints,
+    locatingGps,
+    flyTarget,
+    fitBoundsTarget,
+    sidebarOpen: hasOpenPanel && !isSidebarCollapsed,
+    mapPickTarget,
+    onMapMoveEnd: handleMapMoveEnd,
+    onContextMenu: setContextMenu,
+    onMapClick: handleMapClick,
+    onSelectRoute: handleSelectRoute,
+    onSelectCategoryPlace: handleSelectPlace,
+    onDragWaypoint: handleDragWaypoint,
+    onLocateMe: handleLocateMe,
+    onToggleSpeedHud: handleToggleSpeedHud,
+    onUserManualPan: handleUserManualPan,
+    onCancelMapPick: handleCancelMapPick,
+    onConfirmReport: (r: typeof community.reports[number]) => void community.confirmReport(r),
+    onResolveReport: (r: typeof community.reports[number]) => void community.resolveReport(r),
+    onDeleteReport: (id: string) => void community.removeReport(id),
+    onAddCorridorStop: handleAddCorridorStop,
+    onOpenReportModal: () => handleOpenReportModal(),
+  };
 
   return (
     <main
@@ -1784,101 +1415,46 @@ export default function App() {
 
       {use3D ? (
         <MapErrorBoundary onFailure={handleUseBasicMap}>
-          <Suspense
-            fallback={
-              <div
-                className="grid h-full place-items-center bg-slate-100 text-sm text-slate-600 dark:bg-slate-900 dark:text-slate-200"
-                role="status"
-              >
-                Đang tải bản đồ…
-              </div>
-            }
-          >
+          <Suspense fallback={mapFallbackNode}>
             <MapView3D
+              {...sharedMapProps}
               perspective={cameraPerspective}
-              initialCenter={mapCenter}
-              initialZoom={mapZoom}
-              activeLayer={activeLayer}
-              showSatelliteLabels={showSatelliteLabels}
-              showSpeedSigns={showSpeedSigns}
-              showSpeedHud={showSpeedHud}
               travelMode={travelMode}
-              selectedPlace={selectedPlace}
-              quickInspectPlace={quickInspectPlace}
-              categoryPlaces={categoryPlaces}
-              categoryColor={activeCategory?.color ?? '#2563eb'}
-              waypoints={waypoints}
-              routes={routes}
-              selectedRouteIndex={selectedRouteIndex}
-              activeStep={activeStep}
-              userLocation={displayUserLocation}
-              userAccuracy={userAccuracy}
-              liveFix={activeLiveFix}
               deviceHeading={deviceHeading}
               followHeading={followHeading}
-              navigationMode={navigationMode}
-              navProgress={navProgress}
-              autoFollow={autoFollow}
-              speedSigns={visibleSpeedSigns}
-              tollBooths={visibleTollBooths}
-              measurePoints={measurePoints}
-              locatingGps={locatingGps}
-              flyTarget={flyTarget}
-              fitBoundsTarget={fitBoundsTarget}
-              sidebarOpen={hasOpenPanel && !isSidebarCollapsed}
-              mapPickTarget={mapPickTarget}
               onUseBasicMap={handleUseBasicMap}
-              onMapMoveEnd={handleMapMoveEnd}
-              onContextMenu={setContextMenu}
-              onMapClick={handleMapClick}
-              onSelectRoute={handleSelectRoute}
-              onSelectCategoryPlace={handleSelectPlace}
-              onDragWaypoint={handleDragWaypoint}
-              onLocateMe={handleLocateMe}
-              onToggleSpeedHud={handleToggleSpeedHud}
               onToggleFollowHeading={handleToggleFollowHeading}
-              onUserManualPan={handleUserManualPan}
               onRecenter={handleRecenter}
-              onCancelMapPick={handleCancelMapPick}
             />
           </Suspense>
         </MapErrorBoundary>
       ) : (
-        leafletFallback
+        <Suspense fallback={mapFallbackNode}>
+          <MapView {...sharedMapProps} />
+        </Suspense>
       )}
 
       {!isNavigating && (
         <div
           className={`map-credits fixed bottom-1.5 left-2 z-[900] max-w-[75vw] truncate rounded-md px-1.5 py-0.5 text-[10px] leading-tight pointer-events-auto ${
-            isDark
-              ? 'bg-slate-950/75 text-slate-300'
-              : 'bg-white/80 text-slate-600'
+            isDark ? 'bg-slate-950/75 text-slate-300' : 'bg-white/80 text-slate-600'
           }`}
         >
           {activeLayer !== 'standard' && 'Esri · '}
           {use3D && (
             <>
-              <a
-                href="https://openfreemap.org/"
-                target="_blank"
-                rel="noreferrer"
-              >
+              <a href="https://openfreemap.org/" target="_blank" rel="noreferrer">
                 OpenFreeMap
               </a>
               {' · '}
             </>
           )}
-          <a
-            href="https://www.openstreetmap.org/copyright"
-            target="_blank"
-            rel="noreferrer"
-          >
+          <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">
             © OpenStreetMap
           </a>
         </div>
       )}
 
-      {/* Layer Switcher (embeds 2D/3D camera perspective controls; moves into LiveNavigationHud during nav) */}
       {!isNavigating && layerSwitcherNode}
 
       {/* Desktop Top Category Pills */}
@@ -2045,7 +1621,6 @@ export default function App() {
         </section>
       )}
 
-      {/* Mobile & Desktop Location Permission Prompt */}
       {showLocationPrompt && (
         <LocationPermissionPrompt
           permissionState={permissionState}
@@ -2056,42 +1631,42 @@ export default function App() {
         />
       )}
 
-      {/* Live Navigation Turn-by-Turn Overlay */}
       {isNavigating && (
         <LiveNavigationHud
           notice={toasts.at(-1)?.message}
-          currentStep={currentNavStep}
-          nextStep={nextNavStep}
-          progress={navProgress}
-          rerouting={rerouting}
-          autoFollow={autoFollow}
+          currentStep={nav.currentNavStep}
+          nextStep={nav.nextNavStep}
+          progress={nav.navProgress}
+          rerouting={nav.rerouting}
+          autoFollow={nav.autoFollow}
           voiceEnabled={voiceEnabled}
-          isSimulated={navigationMode === 'simulate'}
-          simSpeedMultiplier={simSpeedMultiplier}
+          isSimulated={nav.navigationMode === 'simulate'}
+          simSpeedMultiplier={nav.simSpeedMultiplier}
           layerSwitcher={layerSwitcherNode}
+          onOpenReport={() => handleOpenReportModal()}
+          onQuickCorridorSearch={(cat) => void routing.searchCorridor(cat)}
           onToggleVoice={handleToggleVoice}
           onRecenter={handleRecenter}
-          onCycleSimSpeed={handleCycleSimSpeed}
-          onExit={handleExitNavigation}
+          onCycleSimSpeed={nav.cycleSimSpeed}
+          onExit={nav.exitNavigation}
         />
       )}
 
-      {/* Floating Live Speedometer & Speed Limit Sign HUD */}
       {showSpeedWidget && (
         <SpeedHud
           speedKmh={roundedSpeedKmh}
           speedLimit={currentSpeedLimit}
           alertMuted={alertMuted}
+          voiceEnabled={voiceEnabled}
           onToggleAlertMute={handleToggleAlertMute}
           onClose={handleCloseSpeedHud}
           isNavigating={isNavigating}
-          isSimulated={navigationMode === 'simulate'}
+          isSimulated={nav.navigationMode === 'simulate'}
           sidebarOffsetDesktop={hasOpenPanel && !isSidebarCollapsed}
           isDark={isDark}
         />
       )}
 
-      {/* Long-press Quick Inspect Card */}
       {!isNavigating && measurePoints.length === 0 && quickInspectPlace && (
         <QuickInspectCard
           place={quickInspectPlace}
@@ -2104,7 +1679,6 @@ export default function App() {
         />
       )}
 
-      {/* Distance Measurement Floating Card */}
       {!isNavigating && measurePoints.length > 0 && (
         <MeasureCard
           points={measurePoints}
@@ -2114,7 +1688,6 @@ export default function App() {
         />
       )}
 
-      {/* Right-click / Mobile Long-press Context Menu */}
       <MapContextMenu
         menu={contextMenu}
         onClose={() => setContextMenu(null)}
@@ -2123,11 +1696,24 @@ export default function App() {
         onLookupAddress={handleLookupAddress}
         onStartMeasure={handleStartMeasure}
         onCopyCoords={handleCopyCoords}
+        onReportHere={(lat, lng) => handleOpenReportModal({ lat, lng })}
         isDark={isDark}
       />
 
-      {/* Toast Notifications (shown inside LiveNavigationHud banner during active nav) */}
+      <CommunityReportModal
+        open={reportModalOpen}
+        location={reportLocation}
+        signedIn={Boolean(community.user)}
+        authFallbackUrl={community.authFallbackUrl}
+        submitting={community.submittingReport}
+        onSubmit={community.submitReport}
+        onClose={() => setReportModalOpen(false)}
+        isDark={isDark}
+      />
+
       {!isNavigating && <ToastContainer toasts={toasts} onDismiss={removeToast} isDark={isDark} />}
+      {/* Keep activeRoute reference clean when needed */}
+      {activeRoute === null && null}
     </main>
   );
 }

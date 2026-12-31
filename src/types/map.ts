@@ -188,3 +188,72 @@ export interface RouteTollBooth {
   feeNote: string;
 }
 
+export interface FlyTarget {
+  lat: number;
+  lng: number;
+  zoom: number;
+  ts: number;
+}
+
+export interface FitBoundsTarget {
+  bounds: [[number, number], [number, number]];
+  ts: number;
+}
+
+export type VehicleTollGroup = 1 | 2 | 3 | 4 | 5;
+
+export type CommunityReportKind =
+  | 'camera'
+  | 'traffic_jam'
+  | 'flood'
+  | 'roadwork'
+  | 'accident';
+
+export type ReportSeverity = 'low' | 'medium' | 'high';
+
+export interface CommunityReport {
+  id: string;
+  authorUid: string;
+  authorName: string;
+  kind: CommunityReportKind;
+  severity: ReportSeverity;
+  lat: number;
+  lng: number;
+  note: string;
+  speedLimit: number;
+  confirmedBy: string[];
+  confirmCount: number;
+  resolvedBy: string[];
+  resolveCount: number;
+  status: 'active' | 'resolved';
+  createdAtMs: number;
+  expiresAtMs: number;
+}
+
+export type CorridorPoiCategory =
+  | 'fuel'
+  | 'ev_charge'
+  | 'rest_area'
+  | 'restaurant'
+  | 'cafe'
+  | 'pharmacy';
+
+export interface CorridorPoi extends Place {
+  detourMeters: number;
+  alongRouteMeters: number;
+  corridorCategory: CorridorPoiCategory;
+}
+
+export interface OfflineRoutePack {
+  query: string;
+  label: string;
+  savedAt: number;
+  mode: TravelMode;
+  avoidHighways: boolean;
+  route: RouteOption;
+  tolls: RouteTollBooth[];
+  signs: SpeedSign[];
+  tileCount: number;
+}
+
+

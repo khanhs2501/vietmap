@@ -1,5 +1,13 @@
-import type { LatLng, MapBounds, Place } from '../types/map';
+import type {
+  CorridorPoi,
+  CorridorPoiCategory,
+  LatLng,
+  MapBounds,
+  Place,
+  RouteOption,
+} from '../types/map';
 import { formatCoords, haversineDistance, parseCoordinateInput } from '../utils/formatters';
+import { queryOverpass } from './overpassClient';
 
 export class GeocodingError extends Error {
   code: 'NOT_FOUND' | 'NETWORK' | 'RATE_LIMITED' | 'ABORTED';
@@ -762,6 +770,28 @@ function setCache(key: string, value: Place[]): void {
   searchCache.set(key, value);
 }
 
+function canUseGeocodeProxy(): boolean {
+  return typeof window !== 'undefined' && /^https?:$/.test(window.location.protocol);
+}
+
+async function fetchWithGeocodeProxy(
+  proxyUrl: string,
+  directUrl: string,
+  init: RequestInit,
+): Promise<Response> {
+  if (canUseGeocodeProxy()) {
+    try {
+      const proxied = await fetch(proxyUrl, init);
+      if (proxied.ok || (proxied.status !== 404 && proxied.status < 500)) {
+        return proxied;
+      }
+    } catch {
+      if (init.signal?.aborted) throw new GeocodingError('ABORTED', 'Đã hủy tìm kiếm.');
+    }
+  }
+  return fetch(directUrl, init);
+}
+
 async function fetchPhotonSearch(
   query: string,
   biasCenter: LatLng | undefined,
@@ -777,10 +807,14 @@ async function fetchPhotonSearch(
     params.set('lon', biasCenter.lng.toFixed(4));
   }
 
-  const res = await fetch(`https://photon.komoot.io/api/?${params.toString()}`, {
-    signal,
-    headers: { Accept: 'application/json' },
-  });
+  const res = await fetchWithGeocodeProxy(
+    `/api/geocode/photon/search?${params.toString()}`,
+    `https://photon.komoot.io/api/?${params.toString()}`,
+    {
+      signal,
+      headers: { Accept: 'application/json' },
+    },
+  );
   if (!res.ok) {
     throw new Error(`Photon HTTP ${res.status}`);
   }
@@ -804,10 +838,14 @@ async function fetchNominatimSearch(
     params.set('countrycodes', countryCodes);
   }
 
-  const res = await fetch(`https://nominatim.openstreetmap.org/search?${params.toString()}`, {
-    signal,
-    headers: { Accept: 'application/json' },
-  });
+  const res = await fetchWithGeocodeProxy(
+    `/api/geocode/nominatim/search?${params.toString()}`,
+    `https://nominatim.openstreetmap.org/search?${params.toString()}`,
+    {
+      signal,
+      headers: { Accept: 'application/json' },
+    },
+  );
   if (res.status === 429) {
     throw new GeocodingError(
       'RATE_LIMITED',
@@ -962,10 +1000,14 @@ export async function reverseGeocode(
       addressdetails: '1',
       'accept-language': 'vi',
     });
-    const res = await fetch(`https://nominatim.openstreetmap.org/reverse?${params.toString()}`, {
-      signal: nomAbort.signal,
-      headers: { Accept: 'application/json' },
-    });
+    const res = await fetchWithGeocodeProxy(
+      `/api/geocode/nominatim/reverse?${params.toString()}`,
+      `https://nominatim.openstreetmap.org/reverse?${params.toString()}`,
+      {
+        signal: nomAbort.signal,
+        headers: { Accept: 'application/json' },
+      },
+    );
     if (res.ok) {
       const data = (await res.json()) as NominatimItem & { error?: string };
       if (!data.error && data.display_name) {
@@ -996,8 +1038,10 @@ export async function reverseGeocode(
   // Fallback: Photon reverse
   const photonAbort = linkAbortSignals(4000, externalSignal);
   try {
-    const res = await fetch(
-      `https://photon.komoot.io/reverse?lat=${encodeURIComponent(String(lat))}&lon=${encodeURIComponent(String(lng))}`,
+    const qs = `lat=${encodeURIComponent(String(lat))}&lon=${encodeURIComponent(String(lng))}`;
+    const res = await fetchWithGeocodeProxy(
+      `/api/geocode/photon/reverse?${qs}`,
+      `https://photon.komoot.io/reverse?${qs}`,
       {
         signal: photonAbort.signal,
         headers: { Accept: 'application/json' },
@@ -1042,10 +1086,14 @@ async function fetchNominatimBounded(
     addressdetails: '1',
     limit: '15',
   });
-  const res = await fetch(`https://nominatim.openstreetmap.org/search?${params.toString()}`, {
-    signal,
-    headers: { Accept: 'application/json' },
-  });
+  const res = await fetchWithGeocodeProxy(
+    `/api/geocode/nominatim/search?${params.toString()}`,
+    `https://nominatim.openstreetmap.org/search?${params.toString()}`,
+    {
+      signal,
+      headers: { Accept: 'application/json' },
+    },
+  );
   if (res.status === 429) {
     throw new GeocodingError(
       'RATE_LIMITED',
@@ -1107,3 +1155,162 @@ export async function searchNearbyCategory(
     nomAbort.cleanup();
   }
 }
+
+export const CORRIDOR_POI_CATEGORIES: Array<{
+  id: CorridorPoiCategory;
+  label: string;
+  osmFilter: string;
+}> = [
+  { id: 'fuel', label: 'Trạm xăng', osmFilter: '["amenity"="fuel"]' },
+  { id: 'ev_charge', label: 'Sạc EV', osmFilter: '["amenity"="charging_station"]' },
+  { id: 'rest_area', label: 'Dừng nghỉ', osmFilter: '["highway"~"services|rest_area"]' },
+  { id: 'restaurant', label: 'Quán ăn', osmFilter: '["amenity"~"restaurant|fast_food"]' },
+  { id: 'cafe', label: 'Cà phê', osmFilter: '["amenity"="cafe"]' },
+  { id: 'pharmacy', label: 'Nhà thuốc', osmFilter: '["amenity"="pharmacy"]' },
+];
+
+interface OverpassPoiRaw {
+  type: 'node' | 'way';
+  id: number;
+  lat?: number;
+  lon?: number;
+  center?: { lat: number; lon: number };
+  tags?: Record<string, string>;
+}
+
+function projectToRouteCorridor(
+  lat: number,
+  lng: number,
+  coords: [number, number][],
+  cumDist: number[],
+): { detourMeters: number; alongRouteMeters: number } {
+  const cosLat = Math.cos((lat * Math.PI) / 180);
+  let bestDetour = Infinity;
+  let bestAlong = 0;
+
+  for (let i = 0; i < coords.length - 1; i++) {
+    const a = coords[i];
+    const b = coords[i + 1];
+    const ax = a[1] * cosLat;
+    const ay = a[0];
+    const bx = b[1] * cosLat;
+    const by = b[0];
+    const px = lng * cosLat;
+    const py = lat;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const lenSq = dx * dx + dy * dy;
+    let t = 0;
+    if (lenSq > 1e-18) {
+      t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+    }
+    const projLat = a[0] + (b[0] - a[0]) * t;
+    const projLng = a[1] + (b[1] - a[1]) * t;
+    const dist = haversineDistance({ lat, lng }, { lat: projLat, lng: projLng });
+    if (dist < bestDetour) {
+      bestDetour = dist;
+      const segLen = cumDist[i + 1] - cumDist[i];
+      bestAlong = cumDist[i] + segLen * t;
+    }
+  }
+  return { detourMeters: Math.round(bestDetour), alongRouteMeters: Math.round(bestAlong) };
+}
+
+export async function searchPlacesAlongRoute(
+  categoryId: CorridorPoiCategory,
+  route: RouteOption,
+  externalSignal?: AbortSignal,
+): Promise<CorridorPoi[]> {
+  const cat = CORRIDOR_POI_CATEGORIES.find((c) => c.id === categoryId);
+  const coords = route.coordinates;
+  if (!cat || coords.length < 2) return [];
+
+  const cumDist: number[] = [0];
+  for (let i = 1; i < coords.length; i++) {
+    cumDist.push(
+      cumDist[i - 1] +
+        haversineDistance(
+          { lat: coords[i - 1][0], lng: coords[i - 1][1] },
+          { lat: coords[i][0], lng: coords[i][1] },
+        ),
+    );
+  }
+
+  // Split route into up to 3 evenly sampled corridor bounding boxes
+  const chunkCount = Math.min(3, Math.max(1, Math.ceil(route.distance / 45_000)));
+  const chunkLen = Math.max(1, Math.floor((coords.length - 1) / chunkCount));
+  const bboxes: string[] = [];
+  const pad = 0.01; // ~1.1km search envelope around each corridor segment
+
+  for (let c = 0; c < chunkCount; c++) {
+    const start = c * chunkLen;
+    const end = c === chunkCount - 1 ? coords.length - 1 : Math.min(coords.length - 1, (c + 1) * chunkLen);
+    let minLat = coords[start][0];
+    let maxLat = coords[start][0];
+    let minLng = coords[start][1];
+    let maxLng = coords[start][1];
+    for (let i = start; i <= end; i++) {
+      const [lat, lng] = coords[i];
+      if (lat < minLat) minLat = lat;
+      if (lat > maxLat) maxLat = lat;
+      if (lng < minLng) minLng = lng;
+      if (lng > maxLng) maxLng = lng;
+    }
+    // Cap huge boxes around the midpoint if route spans across provinces
+    if (maxLat - minLat > 0.45) {
+      const mid = (minLat + maxLat) / 2;
+      minLat = mid - 0.225;
+      maxLat = mid + 0.225;
+    }
+    if (maxLng - minLng > 0.45) {
+      const mid = (minLng + maxLng) / 2;
+      minLng = mid - 0.225;
+      maxLng = mid + 0.225;
+    }
+    bboxes.push(
+      `${(minLat - pad).toFixed(4)},${(minLng - pad).toFixed(4)},${(maxLat + pad).toFixed(4)},${(maxLng + pad).toFixed(4)}`,
+    );
+  }
+
+  const queryParts = bboxes
+    .map((bbox) => `node${cat.osmFilter}(${bbox});way${cat.osmFilter}(${bbox});`)
+    .join('');
+  const query = `[out:json][timeout:8];(${queryParts});out body center 45;`;
+  const elements = await queryOverpass<OverpassPoiRaw>(query, 8000, externalSignal);
+  if (!elements) return [];
+
+  const deduped = new Map<string, CorridorPoi>();
+  for (const el of elements) {
+    const lat = el.type === 'node' ? el.lat : el.center?.lat;
+    const lng = el.type === 'node' ? el.lon : el.center?.lon;
+    if (lat === undefined || lng === undefined) continue;
+    const { detourMeters, alongRouteMeters } = projectToRouteCorridor(lat, lng, coords, cumDist);
+    if (detourMeters > 750) continue;
+    const name =
+      el.tags?.name?.trim() ||
+      el.tags?.brand?.trim() ||
+      el.tags?.operator?.trim() ||
+      cat.label;
+    const addrParts = [el.tags?.['addr:street'], el.tags?.['addr:district'] || el.tags?.['addr:city']].filter(
+      Boolean,
+    );
+    const key = `${lat.toFixed(4)}_${lng.toFixed(4)}`;
+    if (deduped.has(key)) continue;
+    deduped.set(key, {
+      id: `cor_${categoryId}_${el.type}_${el.id}`,
+      name,
+      address: addrParts.length > 0 ? addrParts.join(', ') : `${cat.label} · lệch ${detourMeters} m`,
+      lat,
+      lng,
+      category: cat.label,
+      detourMeters,
+      alongRouteMeters,
+      corridorCategory: categoryId,
+    });
+  }
+
+  return Array.from(deduped.values())
+    .sort((a, b) => a.alongRouteMeters - b.alongRouteMeters)
+    .slice(0, 15);
+}
+

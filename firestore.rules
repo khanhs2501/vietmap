@@ -1,0 +1,377 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Collection: reports
+// Document ID: auto-generated report ID (Firestore addDoc)
+// PII Status: Public, PII-free (NO email, phone, address, or private settings)
+// Fields:
+//   - authorUid: string (required, immutable, length 1..128) - Creator Firebase Auth UID
+//   - authorName: string (required, immutable, length 1..60) - 'Tài xế VietMap' or trimmed Google ID token name (<= 60 chars)
+//   - kind: string (required, immutable) - Enum: ['camera', 'traffic_jam', 'flood', 'roadwork', 'accident']
+//   - severity: string (required, author-mutable) - Enum: ['low', 'medium', 'high']
+//   - lat: number (required, immutable, -90..90) - Latitude in decimal degrees
+//   - lng: number (required, immutable, -180..180) - Longitude in decimal degrees
+//   - note: string (required, author-mutable, length 0..180) - Optional short driver note
+//   - speedLimit: int (required, author-mutable) - 0 (unspecified / non-camera) or 10..150 km/h (camera only)
+//   - confirmedBy: list<string> (required, peer-toggleable, size <= 200, unique UIDs) - Users confirming report
+//   - confirmCount: int (required, peer-toggleable, 0..200) - Must equal confirmedBy.size()
+//   - resolvedBy: list<string> (required, peer-toggleable, size <= 50, unique UIDs) - Users voting report cleared
+//   - resolveCount: int (required, peer-toggleable, 0..50) - Must equal resolvedBy.size()
+//   - status: string (required, author-mutable) - Enum: ['active', 'resolved']; must be 'active' on create
+//   - createdAt: timestamp (required, immutable) - Must equal request.time on create
+//   - expiresAt: timestamp (required, immutable) - Must be > request.time and within per-kind TTL cap on create
+//       (traffic_jam <= 3h, accident <= 5h, flood <= 7h, roadwork <= 8d, camera <= 31d; includes clock-skew buffer)
+//
+// Collection: userLibraries
+// Document ID: {userId} (Firebase Auth UID)
+// PII Status: Private, owner-only
+// Fields:
+//   - ownerId: string (required, immutable, length 1..128) - Must equal {userId} and request.auth.uid
+//   - favorites: list<map> (required, owner-mutable, size <= 100) - Saved Place items
+//   - savedRoutes: list<string> (required, owner-mutable, size <= 30, each string <= 600 chars) - Saved route query strings
+//   - updatedAt: timestamp (required, owner-mutable) - Must equal request.time on create and update
+//
+// Note: Firestore Security Rules CEL cannot iterate arbitrary-length lists.
+// savedRoutes elements (max 30) are checked at indices 0..29 in
+// isValidSavedRoutesList (is string && size() <= 600) and sanitized client-side
+// by sanitizeSavedRoutes in src/services/communityService.ts. favorites (max 100)
+// element shapes and field lengths are sanitized/bounded client-side by
+// sanitizeFavoritePlace in src/services/communityService.ts, and this
+// owner-only document remains subject to Firestore's 1 MiB document size limit.
+//
+// ===============================================================
+// Access Matrix
+// ===============================================================
+//
+// Authentication: isAuthenticated() requires request.auth != null and
+//   request.auth.token.firebase.sign_in_provider == 'google.com'.
+//
+// /reports/{reportId} (explicitly requested public PII-free map report layer)
+//   - get, list: public (true); aligns with subscribeActiveReports where('expiresAt', '>', ...).orderBy('expiresAt', 'desc').limit(150)
+//   - create: authenticated; authorUid == request.auth.uid, authorName bound to
+//             'Tài xế VietMap' or trimmed request.auth.token.name (sliced to 60 chars),
+//             confirmedBy == [request.auth.uid], confirmCount == 1, resolvedBy == [],
+//             resolveCount == 0, status == 'active', createdAt == request.time,
+//             per-kind expiresAt cap via hasValidExpiryForKind
+//   - update: authenticated, three isolated branches:
+//       Branch A (author): resource.data.authorUid == request.auth.uid && resource.data.expiresAt > request.time
+//         mutable: ['note', 'severity', 'status', 'speedLimit']
+//         immutable: ['authorUid', 'authorName', 'createdAt', 'expiresAt', 'lat', 'lng', 'kind', 'confirmedBy', 'confirmCount', 'resolvedBy', 'resolveCount']
+//       Branch B (peer confirm toggle): request.auth.uid != resource.data.authorUid
+//         mutable: ['confirmedBy', 'confirmCount'] with exact .toSet() union/difference and +/- 1 delta (>= 0);
+//         vote additions require status == 'active' && expiresAt > request.time (un-voting allowed anytime)
+//       Branch C (peer resolve toggle): request.auth.uid != resource.data.authorUid
+//         mutable: ['resolvedBy', 'resolveCount'] with exact .toSet() union/difference and +/- 1 delta (>= 0);
+//         vote additions require status == 'active' && expiresAt > request.time (un-voting allowed anytime)
+//   - delete: authenticated author only (resource.data.authorUid == request.auth.uid), allowed anytime
+//
+// /userLibraries/{userId}
+//   - get: owner only (isOwner(userId))
+//   - list: denied (false)
+//   - create: owner only + isValidUserLibrary(request.resource.data, userId)
+//   - update: owner only + isValidUserLibrary(request.resource.data, userId) + ownerId immutable
+//   - delete: owner only (isOwner(userId))
+//
+// /{document=**} (all other paths)
+//   - read, write: denied (false)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider == 'google.com';
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function hasValidAuthorName(data) {
+      return data.authorName == 'Tài xế VietMap'
+        || (
+          'name' in request.auth.token
+          && request.auth.token.name is string
+          && (
+            (
+              request.auth.token.name.trim().size() > 0
+              && request.auth.token.name.trim().size() <= 60
+              && data.authorName == request.auth.token.name.trim()
+            )
+            || (
+              request.auth.token.name.trim().size() > 60
+              && data.authorName == request.auth.token.name.trim()[0:60]
+            )
+          )
+        );
+    }
+
+    function hasValidExpiryForKind(data) {
+      return data.expiresAt is timestamp
+        && data.expiresAt > request.time
+        && (
+          (data.kind == 'traffic_jam' && data.expiresAt <= request.time + duration.value(3, 'h'))
+          || (data.kind == 'accident' && data.expiresAt <= request.time + duration.value(5, 'h'))
+          || (data.kind == 'flood' && data.expiresAt <= request.time + duration.value(7, 'h'))
+          || (data.kind == 'roadwork' && data.expiresAt <= request.time + duration.value(8, 'd'))
+          || (data.kind == 'camera' && data.expiresAt <= request.time + duration.value(31, 'd'))
+        );
+    }
+
+    function isValidSavedRoutesRange(routes, startIdx) {
+      let len = routes.size();
+      return (startIdx >= len || (routes[startIdx] is string && routes[startIdx].size() <= 600))
+        && (startIdx + 1 >= len || (routes[startIdx + 1] is string && routes[startIdx + 1].size() <= 600))
+        && (startIdx + 2 >= len || (routes[startIdx + 2] is string && routes[startIdx + 2].size() <= 600))
+        && (startIdx + 3 >= len || (routes[startIdx + 3] is string && routes[startIdx + 3].size() <= 600))
+        && (startIdx + 4 >= len || (routes[startIdx + 4] is string && routes[startIdx + 4].size() <= 600));
+    }
+
+    function isValidSavedRoutesList(routes) {
+      return routes is list
+        && routes.size() <= 30
+        && (0 >= routes.size() || isValidSavedRoutesRange(routes, 0))
+        && (5 >= routes.size() || isValidSavedRoutesRange(routes, 5))
+        && (10 >= routes.size() || isValidSavedRoutesRange(routes, 10))
+        && (15 >= routes.size() || isValidSavedRoutesRange(routes, 15))
+        && (20 >= routes.size() || isValidSavedRoutesRange(routes, 20))
+        && (25 >= routes.size() || isValidSavedRoutesRange(routes, 25));
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidReport(data) {
+      let requiredFields = [
+        'authorUid',
+        'authorName',
+        'kind',
+        'severity',
+        'lat',
+        'lng',
+        'note',
+        'speedLimit',
+        'confirmedBy',
+        'confirmCount',
+        'resolvedBy',
+        'resolveCount',
+        'status',
+        'createdAt',
+        'expiresAt'
+      ];
+      return data.keys().hasAll(requiredFields)
+        && data.keys().hasOnly(requiredFields)
+        && data.authorUid is string
+        && data.authorUid.size() >= 1
+        && data.authorUid.size() <= 128
+        && data.authorName is string
+        && data.authorName.size() >= 1
+        && data.authorName.size() <= 60
+        && data.kind is string
+        && data.kind in ['camera', 'traffic_jam', 'flood', 'roadwork', 'accident']
+        && data.severity is string
+        && data.severity in ['low', 'medium', 'high']
+        && data.lat is number
+        && data.lat >= -90
+        && data.lat <= 90
+        && data.lng is number
+        && data.lng >= -180
+        && data.lng <= 180
+        && data.note is string
+        && data.note.size() <= 180
+        && data.speedLimit is int
+        && (data.speedLimit == 0 || (data.kind == 'camera' && data.speedLimit >= 10 && data.speedLimit <= 150))
+        && data.confirmedBy is list
+        && data.confirmedBy.size() <= 200
+        && data.confirmedBy.size() == data.confirmedBy.toSet().size()
+        && data.confirmCount is int
+        && data.confirmCount >= 0
+        && data.confirmCount <= 200
+        && data.confirmCount == data.confirmedBy.size()
+        && data.resolvedBy is list
+        && data.resolvedBy.size() <= 50
+        && data.resolvedBy.size() == data.resolvedBy.toSet().size()
+        && data.resolveCount is int
+        && data.resolveCount >= 0
+        && data.resolveCount <= 50
+        && data.resolveCount == data.resolvedBy.size()
+        && data.status is string
+        && data.status in ['active', 'resolved']
+        && data.createdAt is timestamp
+        && data.expiresAt is timestamp
+        && data.expiresAt > data.createdAt;
+    }
+
+    function isAuthorReportUpdate() {
+      return isAuthenticated()
+        && resource.data.get('authorUid', '') == request.auth.uid
+        && resource.data.get('expiresAt', request.time) > request.time
+        && isValidReport(request.resource.data)
+        && areImmutableFieldsUnchanged([
+          'authorUid',
+          'authorName',
+          'createdAt',
+          'expiresAt',
+          'lat',
+          'lng',
+          'kind',
+          'confirmedBy',
+          'confirmCount',
+          'resolvedBy',
+          'resolveCount'
+        ])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'note',
+          'severity',
+          'status',
+          'speedLimit'
+        ]);
+    }
+
+    function isValidConfirmToggle(uid) {
+      let oldList = resource.data.get('confirmedBy', []);
+      let newList = request.resource.data.get('confirmedBy', []);
+      let oldCount = resource.data.get('confirmCount', 0);
+      let newCount = request.resource.data.get('confirmCount', 0);
+      return isAuthenticated()
+        && resource.data.get('authorUid', '') != ''
+        && uid != resource.data.get('authorUid', '')
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['confirmedBy', 'confirmCount'])
+        && isValidReport(request.resource.data)
+        && oldList is list
+        && oldCount is int
+        && (
+          (
+            !(uid in oldList)
+            && resource.data.get('status', '') == 'active'
+            && resource.data.get('expiresAt', request.time) > request.time
+            && newList.size() == oldList.size() + 1
+            && newList.size() == newList.toSet().size()
+            && newList.toSet() == oldList.toSet().union([uid].toSet())
+            && newCount == oldCount + 1
+          )
+          || (
+            (uid in oldList)
+            && newList.size() == oldList.size() - 1
+            && newList.size() == newList.toSet().size()
+            && newList.toSet() == oldList.toSet().difference([uid].toSet())
+            && newCount >= 0
+            && newCount == oldCount - 1
+          )
+        );
+    }
+
+    function isValidResolveToggle(uid) {
+      let oldList = resource.data.get('resolvedBy', []);
+      let newList = request.resource.data.get('resolvedBy', []);
+      let oldCount = resource.data.get('resolveCount', 0);
+      let newCount = request.resource.data.get('resolveCount', 0);
+      return isAuthenticated()
+        && resource.data.get('authorUid', '') != ''
+        && uid != resource.data.get('authorUid', '')
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['resolvedBy', 'resolveCount'])
+        && isValidReport(request.resource.data)
+        && oldList is list
+        && oldCount is int
+        && (
+          (
+            !(uid in oldList)
+            && resource.data.get('status', '') == 'active'
+            && resource.data.get('expiresAt', request.time) > request.time
+            && newList.size() == oldList.size() + 1
+            && newList.size() == newList.toSet().size()
+            && newList.toSet() == oldList.toSet().union([uid].toSet())
+            && newCount == oldCount + 1
+          )
+          || (
+            (uid in oldList)
+            && newList.size() == oldList.size() - 1
+            && newList.size() == newList.toSet().size()
+            && newList.toSet() == oldList.toSet().difference([uid].toSet())
+            && newCount >= 0
+            && newCount == oldCount - 1
+          )
+        );
+    }
+
+    function isValidUserLibrary(data, userId) {
+      let requiredFields = ['ownerId', 'favorites', 'savedRoutes', 'updatedAt'];
+      return data.keys().hasAll(requiredFields)
+        && data.keys().hasOnly(requiredFields)
+        && data.ownerId is string
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.ownerId == userId
+        && data.favorites is list
+        && data.favorites.size() <= 100
+        && isValidSavedRoutesList(data.savedRoutes)
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Public PII-free community road reports shown on the map layer.
+    match /reports/{reportId} {
+      allow get, list: if true;
+
+      allow create: if isAuthenticated()
+        && isValidReport(request.resource.data)
+        && hasValidAuthorName(request.resource.data)
+        && hasValidExpiryForKind(request.resource.data)
+        && request.resource.data.authorUid == request.auth.uid
+        && request.resource.data.confirmedBy == [request.auth.uid]
+        && request.resource.data.confirmCount == 1
+        && request.resource.data.resolvedBy == []
+        && request.resource.data.resolveCount == 0
+        && request.resource.data.status == 'active'
+        && request.resource.data.createdAt == request.time;
+
+      allow update: if isAuthenticated()
+        && (
+          isAuthorReportUpdate()
+          || isValidConfirmToggle(request.auth.uid)
+          || isValidResolveToggle(request.auth.uid)
+        );
+
+      allow delete: if isAuthenticated()
+        && resource.data.get('authorUid', '') == request.auth.uid;
+    }
+
+    // Private owner-only favorites and saved route queries.
+    match /userLibraries/{userId} {
+      allow get: if isOwner(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId)
+        && isValidUserLibrary(request.resource.data, userId);
+
+      allow update: if isOwner(userId)
+        && isValidUserLibrary(request.resource.data, userId)
+        && areImmutableFieldsUnchanged(['ownerId']);
+
+      allow delete: if isOwner(userId);
+    }
+
+    // Default deny all other paths.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

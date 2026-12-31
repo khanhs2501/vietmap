@@ -1,6 +1,6 @@
-import { memo, type ReactNode } from 'react';
-import { Loader2, LocateFixed, Volume2, VolumeX, X } from 'lucide-react';
-import type { NavigationProgress, RouteStep } from '../types/map';
+import { memo, useState, type ReactNode } from 'react';
+import { AlertTriangle, Fuel, Loader2, LocateFixed, Volume2, VolumeX, X } from 'lucide-react';
+import type { CorridorPoiCategory, NavigationProgress, RouteStep } from '../types/map';
 import { formatDistance, formatDuration, formatEta } from '../utils/formatters';
 import { ManeuverGlyph } from './ManeuverGlyph';
 
@@ -15,6 +15,8 @@ interface LiveNavigationHudProps {
   isSimulated: boolean;
   simSpeedMultiplier: number;
   layerSwitcher?: ReactNode;
+  onOpenReport?: () => void;
+  onQuickCorridorSearch?: (category: CorridorPoiCategory) => void;
   onToggleVoice: () => void;
   onRecenter: () => void;
   onCycleSimSpeed: () => void;
@@ -32,11 +34,14 @@ function LiveNavigationHud({
   isSimulated,
   simSpeedMultiplier,
   layerSwitcher,
+  onOpenReport,
+  onQuickCorridorSearch,
   onToggleVoice,
   onRecenter,
   onCycleSimSpeed,
   onExit,
 }: LiveNavigationHudProps) {
+  const [stopMenuOpen, setStopMenuOpen] = useState(false);
   const remainingDist = progress?.remainingDistance ?? 0;
   const remainingDur = progress?.remainingDuration ?? 0;
   const distToNext = progress?.distanceToNextStep ?? 0;
@@ -175,7 +180,59 @@ function LiveNavigationHud({
           </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0 relative">
+          {onQuickCorridorSearch && (
+            <div className="relative">
+              <button
+                type="button"
+                aria-label="Tìm điểm dừng nhanh"
+                aria-expanded={stopMenuOpen}
+                onClick={() => setStopMenuOpen((v) => !v)}
+                className="flex items-center justify-center size-9 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 transition-colors cursor-pointer"
+                title="Tìm trạm xăng, sạc EV, dừng nghỉ dọc tuyến"
+              >
+                <Fuel className="w-4 h-4" />
+              </button>
+              {stopMenuOpen && (
+                <div
+                  className="absolute bottom-11 right-0 w-40 rounded-xl bg-slate-900 border border-slate-700 shadow-2xl p-1.5 space-y-1 z-[1160]"
+                  role="menu"
+                >
+                  {(
+                    [
+                      { id: 'fuel', label: 'Trạm xăng' },
+                      { id: 'ev_charge', label: 'Sạc EV' },
+                      { id: 'rest_area', label: 'Dừng nghỉ' },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setStopMenuOpen(false);
+                        onQuickCorridorSearch(item.id);
+                      }}
+                      className="w-full text-left px-2.5 py-2 rounded-lg text-xs font-semibold text-slate-100 hover:bg-slate-800 cursor-pointer"
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+          {onOpenReport && (
+            <button
+              type="button"
+              aria-label="Báo cáo sự cố"
+              onClick={onOpenReport}
+              className="flex items-center justify-center size-9 rounded-xl bg-purple-600/90 hover:bg-purple-600 text-white transition-colors cursor-pointer"
+              title="Báo cáo sự cố / camera"
+            >
+              <AlertTriangle className="w-4 h-4" />
+            </button>
+          )}
           {!autoFollow && (
             <button
               type="button"
@@ -184,7 +241,7 @@ function LiveNavigationHud({
               className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-xs font-bold transition-colors cursor-pointer"
             >
               <LocateFixed className="w-4 h-4" />
-              <span>Căn giữa</span>
+              <span className="hidden sm:inline">Căn giữa</span>
             </button>
           )}
           <button

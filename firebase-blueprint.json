@@ -1,0 +1,133 @@
+{
+  "entities": {
+    "RoadReport": {
+      "title": "Community Road Report",
+      "description": "Public, PII-free community road hazard or camera report shared on the map with peer confirmation and resolution voting.",
+      "type": "object",
+      "properties": {
+        "authorUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the report creator.",
+          "maxLength": 128
+        },
+        "authorName": {
+          "type": "string",
+          "description": "PII-free display label of the creator.",
+          "maxLength": 60
+        },
+        "kind": {
+          "type": "string",
+          "description": "Type of report.",
+          "enum": ["camera", "traffic_jam", "flood", "roadwork", "accident"]
+        },
+        "severity": {
+          "type": "string",
+          "description": "Severity level.",
+          "enum": ["low", "medium", "high"]
+        },
+        "lat": {
+          "type": "number",
+          "description": "Latitude in decimal degrees (-90 to 90)."
+        },
+        "lng": {
+          "type": "number",
+          "description": "Longitude in decimal degrees (-180 to 180)."
+        },
+        "note": {
+          "type": "string",
+          "description": "Optional short driver note.",
+          "maxLength": 180
+        },
+        "speedLimit": {
+          "type": "integer",
+          "description": "Optional speed limit in km/h for cameras (0 when unspecified, 10..150 otherwise)."
+        },
+        "confirmedBy": {
+          "type": "array",
+          "description": "Unique UIDs confirming the report is still valid (max 200).",
+          "items": { "type": "string", "maxLength": 128 }
+        },
+        "confirmCount": {
+          "type": "integer",
+          "description": "Must match confirmedBy size (0..200)."
+        },
+        "resolvedBy": {
+          "type": "array",
+          "description": "Unique UIDs voting that the incident has cleared (max 50).",
+          "items": { "type": "string", "maxLength": 128 }
+        },
+        "resolveCount": {
+          "type": "integer",
+          "description": "Must match resolvedBy size (0..50)."
+        },
+        "status": {
+          "type": "string",
+          "description": "Active or resolved status.",
+          "enum": ["active", "resolved"]
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "Firestore server timestamp set on create."
+        },
+        "expiresAt": {
+          "type": "string",
+          "description": "Firestore timestamp after which the report stops appearing on the map."
+        }
+      },
+      "required": [
+        "authorUid",
+        "authorName",
+        "kind",
+        "severity",
+        "lat",
+        "lng",
+        "note",
+        "speedLimit",
+        "confirmedBy",
+        "confirmCount",
+        "resolvedBy",
+        "resolveCount",
+        "status",
+        "createdAt",
+        "expiresAt"
+      ]
+    },
+    "UserLibrary": {
+      "title": "Private User Library",
+      "description": "Owner-only synced favorite places and saved route queries.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID matching document ID.",
+          "maxLength": 128
+        },
+        "favorites": {
+          "type": "array",
+          "description": "Saved Place items (max 100).",
+          "items": { "type": "object" }
+        },
+        "savedRoutes": {
+          "type": "array",
+          "description": "Saved URL route query strings (max 30, each <= 600 chars).",
+          "items": { "type": "string", "maxLength": 600 }
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "Firestore server timestamp of latest update."
+        }
+      },
+      "required": ["ownerId", "favorites", "savedRoutes", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/reports/{reportId}": {
+      "schema": "RoadReport",
+      "description": "Public PII-free community road reports (cameras, traffic jams, floods, roadworks, accidents)."
+    },
+    "/userLibraries/{userId}": {
+      "schema": "UserLibrary",
+      "description": "Private owner-only favorites and saved route queries synced across devices."
+    }
+  }
+}

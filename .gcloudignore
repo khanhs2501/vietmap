@@ -26,3 +26,6 @@ coverage/
 *.d.ts
 *.tsbuildinfo
 public/
+firebase-blueprint.json
+firestore.rules
+
