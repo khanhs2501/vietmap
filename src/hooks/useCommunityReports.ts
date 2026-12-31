@@ -1,19 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
+import type { User } from 'firebase/auth';
 import type { CommunityReport, Place, ToastType } from '../types/map';
-import { auth, signInWithGoogle, signOutGoogle } from '../services/firebase';
-import {
-  createRoadReport,
-  deleteRoadReport,
-  loadUserLibrary,
-  saveUserLibrary,
-  subscribeActiveReports,
-  toggleReportVote,
-  type CreateRoadReportInput,
-} from '../services/communityService';
+import type { CreateRoadReportInput } from '../services/communityService';
+
+const loadService = () => import('../services/communityService');
 
 interface UseCommunityReportsParams {
   enabled: boolean;
+  accountOpen: boolean;
   favorites: Place[];
   savedRoutes: string[];
   onMergeLibrary: (nextFavorites: Place[], nextRoutes: string[]) => void;
@@ -22,6 +16,7 @@ interface UseCommunityReportsParams {
 
 export function useCommunityReports({
   enabled,
+  accountOpen,
   favorites,
   savedRoutes,
   onMergeLibrary,
@@ -33,39 +28,58 @@ export function useCommunityReports({
   const [submittingReport, setSubmittingReport] = useState(false);
   const [syncingLibrary, setSyncingLibrary] = useState(false);
 
-  // Track Firebase Auth user state
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (nextUser) => {
-      setUser(nextUser);
-      if (nextUser) {
-        setAuthFallbackUrl(null);
-      }
-    });
-    return () => unsub();
-  }, []);
+  const [accountError, setAccountError] = useState<string | null>(null);
+  const [service, setService] = useState<Awaited<ReturnType<typeof loadService>> | null>(null);
 
-  // Subscribe to public PII-free active community reports layer
+  // Keep authentication and Firestore off the initial map rendering path.
   useEffect(() => {
-    if (!enabled) {
+    if (service || (!enabled && !accountOpen)) return;
+    let cancelled = false;
+    const load = () => {
+      if (!navigator.onLine) return;
+      void loadService().then(module => {
+        if (!cancelled) setService(module);
+      }).catch(() => {
+        if (!cancelled && accountOpen) setAccountError('Chưa kết nối được dịch vụ tài khoản.');
+      });
+    };
+    const timer = window.setTimeout(load, accountOpen ? 0 : 1500);
+    window.addEventListener('online', load);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      window.removeEventListener('online', load);
+    };
+  }, [enabled, accountOpen, service]);
+
+  useEffect(() => service?.auth.onAuthStateChanged(next => {
+    setUser(next);
+    if (next) setAuthFallbackUrl(null);
+  }), [service]);
+
+  useEffect(() => {
+    if (!enabled || !service) {
       setReports([]);
       return;
     }
-    const unsub = subscribeActiveReports(
-      (items) => setReports(items),
-      () => {
-        // Keep UI graceful if offline or Firestore rules/index still syncing
-      },
-    );
-    return () => unsub();
-  }, [enabled]);
+    return service.subscribeActiveReports(setReports, () => setReports([]));
+  }, [enabled, service]);
 
   const ensureSignedIn = useCallback(async (): Promise<User | null> => {
-    if (auth.currentUser) return auth.currentUser;
-    const res = await signInWithGoogle();
-    if (res.fallbackUrl) setAuthFallbackUrl(res.fallbackUrl);
-    if (res.errorMessage) addToast('warning', res.errorMessage);
-    return res.user;
-  }, [addToast]);
+    setAccountError(null);
+    try {
+      if (!navigator.onLine) throw new Error('offline');
+      const api = service ?? await loadService();
+      if (api.auth.currentUser) return api.auth.currentUser;
+      const res = await api.signInWithGoogle();
+      setAuthFallbackUrl(res.fallbackUrl ?? null);
+      setAccountError(res.errorMessage ?? null);
+      return res.user;
+    } catch {
+      setAccountError('Cần kết nối mạng để đăng nhập. Hãy thử lại.');
+      return null;
+    }
+  }, [service]);
 
   const signIn = useCallback(async () => {
     const signed = await ensureSignedIn();
@@ -73,6 +87,7 @@ export function useCommunityReports({
       addToast('success', `Đã đăng nhập: ${signed.displayName || 'Tài khoản Google'}`);
       setSyncingLibrary(true);
       try {
+        const { loadUserLibrary, saveUserLibrary } = await loadService();
         const remote = await loadUserLibrary(signed.uid);
         if (remote) {
           const favMap = new Map<string, Place>();
@@ -90,7 +105,7 @@ export function useCommunityReports({
           await saveUserLibrary(signed.uid, favorites, savedRoutes);
         }
       } catch {
-        addToast('warning', 'Đã đăng nhập, nhưng chưa đồng bộ được thư viện đám mây.');
+        setAccountError('Đã đăng nhập nhưng chưa đồng bộ được thư viện. Hãy thử lại.');
       } finally {
         setSyncingLibrary(false);
       }
@@ -98,26 +113,35 @@ export function useCommunityReports({
   }, [ensureSignedIn, favorites, savedRoutes, onMergeLibrary, addToast]);
 
   const signOut = useCallback(async () => {
-    await signOutGoogle();
-    addToast('info', 'Đã đăng xuất khỏi tài khoản Google.');
+    setAccountError(null);
+    try {
+      await (await loadService()).signOutGoogle();
+    } catch {
+      setAccountError('Chưa đăng xuất được. Hãy thử lại.');
+    }
   }, [addToast]);
 
   const syncLibraryNow = useCallback(async () => {
-    const current = auth.currentUser;
+    setAccountError(null);
+    if (!navigator.onLine) {
+      setAccountError('Cần kết nối mạng để đồng bộ.');
+      return;
+    }
+    const current = service?.auth.currentUser;
     if (!current) {
       await signIn();
       return;
     }
     setSyncingLibrary(true);
     try {
-      await saveUserLibrary(current.uid, favorites, savedRoutes);
+      await (await loadService()).saveUserLibrary(current.uid, favorites, savedRoutes);
       addToast('success', 'Đã sao lưu địa điểm & lộ trình lên đám mây.');
     } catch {
-      addToast('warning', 'Chưa thể đồng bộ lúc này. Vui lòng thử lại sau.');
+      setAccountError('Chưa thể đồng bộ lúc này. Vui lòng thử lại sau.');
     } finally {
       setSyncingLibrary(false);
     }
-  }, [signIn, favorites, savedRoutes, addToast]);
+  }, [service, signIn, favorites, savedRoutes, addToast]);
 
   const submitReport = useCallback(
     async (input: CreateRoadReportInput): Promise<boolean> => {
@@ -125,7 +149,7 @@ export function useCommunityReports({
       try {
         const signed = await ensureSignedIn();
         if (!signed) return false;
-        await createRoadReport(input);
+        await (await loadService()).createRoadReport(input);
         addToast('success', 'Đã gửi báo cáo cộng đồng lên bản đồ!');
         return true;
       } catch {
@@ -143,7 +167,7 @@ export function useCommunityReports({
       try {
         const signed = await ensureSignedIn();
         if (!signed) return;
-        await toggleReportVote(report, 'confirm');
+        await (await loadService()).toggleReportVote(report, 'confirm');
         addToast('success', 'Đã cập nhật xác nhận báo cáo.');
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Chưa thể xác nhận báo cáo.';
@@ -158,7 +182,7 @@ export function useCommunityReports({
       try {
         const signed = await ensureSignedIn();
         if (!signed) return;
-        await toggleReportVote(report, 'resolve');
+        await (await loadService()).toggleReportVote(report, 'resolve');
         addToast('info', 'Đã gửi phản hồi sự cố đã hết.');
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Chưa thể cập nhật trạng thái.';
@@ -171,7 +195,7 @@ export function useCommunityReports({
   const removeReport = useCallback(
     async (reportId: string) => {
       try {
-        await deleteRoadReport(reportId);
+        await (await loadService()).deleteRoadReport(reportId);
         addToast('info', 'Đã xóa báo cáo của bạn.');
       } catch {
         addToast('warning', 'Không thể xóa báo cáo này.');
@@ -183,6 +207,7 @@ export function useCommunityReports({
   return {
     user,
     authFallbackUrl,
+    accountError,
     reports,
     submittingReport,
     syncingLibrary,

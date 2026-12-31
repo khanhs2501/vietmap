@@ -16,6 +16,7 @@ export interface UrlMapState {
     mode: TravelMode;
     waypoints: UrlDirectionPoint[];
     avoidHighways?: boolean;
+    avoidTolls?: boolean;
   };
 }
 
@@ -92,6 +93,7 @@ export function parseUrlState(search: string): UrlMapState {
         mode,
         waypoints,
         ...(avoidHighways ? { avoidHighways } : {}),
+        ...(mode === 'driving' && params.get('notoll') === '1' ? { avoidTolls: true } : {}),
       };
       return state;
     }
@@ -134,6 +136,9 @@ export function buildUrlQuery(state: UrlMapState): string {
     params.set('mode', state.directions.mode);
     if (state.directions.mode === 'driving' && state.directions.avoidHighways) {
       params.set('nohw', '1');
+    }
+    if (state.directions.mode === 'driving' && state.directions.avoidTolls) {
+      params.set('notoll', '1');
     }
     params.set(
       'wp',

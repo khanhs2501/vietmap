@@ -48,7 +48,7 @@ import {
   createWaypointIcon,
   fixLeafletDefaultIcon,
 } from '../utils/leafletIcons';
-import { COMMUNITY_REPORT_LABELS } from '../services/communityService';
+import { COMMUNITY_REPORT_LABELS } from '../data/reportLabels';
 import { formatVnd } from '../services/tollService';
 import {
   computePolylineLength,
@@ -496,6 +496,7 @@ function MapView({
           key={`${activeLayer}-${mapLoad.attempt}`}
           eventHandlers={{ tileload: mapLoad.ready, tileerror: mapLoad.failed }}
           url={tile.url}
+          crossOrigin={activeLayer === 'standard' ? 'anonymous' : false}
           attribution={tile.attribution}
           {...(tile.subdomains ? { subdomains: tile.subdomains } : {})}
           maxZoom={tile.maxZoom}

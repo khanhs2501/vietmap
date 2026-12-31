@@ -230,8 +230,8 @@ export function trackPositionOnRoute(
       remainingDuration: 0,
       currentStepIndex: 0,
       distanceToNextStep: 0,
-      isArrived: true,
-      isOffRoute: false,
+      isArrived: Boolean(coords.length) && haversineDistance(pos, fallback) < 30,
+      isOffRoute: haversineDistance(pos, fallback) > 65,
     };
   }
 
@@ -273,7 +273,7 @@ export function trackPositionOnRoute(
   const totalRouteLen = cumDist[coords.length - 1];
   const remainingDistance = Math.max(0, distToNextVertex + (totalRouteLen - cumDist[nextCoordIdx]));
 
-  const ratio = route.distance > 0 ? Math.min(1, remainingDistance / route.distance) : 0;
+  const ratio = totalRouteLen > 0 ? Math.min(1, remainingDistance / totalRouteLen) : 0;
   const remainingDuration = route.duration * ratio;
 
   let currentStepIndex = Math.max(0, route.steps.length - 1);
@@ -282,11 +282,6 @@ export function trackPositionOnRoute(
   if (route.steps.length > 0) {
     for (let s = 0; s < route.steps.length; s++) {
       const stepIdxOnLine = stepCoordIndices[s];
-      if (s === 0 && bestSegmentIndex === 0 && route.steps.length > 1) {
-        currentStepIndex = 1;
-        distanceToNextStep = haversineDistance(bestPoint, route.steps[1].location);
-        break;
-      }
       if (stepIdxOnLine > bestSegmentIndex) {
         currentStepIndex = s;
         distanceToNextStep = Math.max(
@@ -306,7 +301,10 @@ export function trackPositionOnRoute(
     remainingDuration,
     currentStepIndex,
     distanceToNextStep,
-    isArrived: remainingDistance < 30,
+    // Projection can land on the endpoint even when the vehicle is far past it.
+    isArrived: remainingDistance < 30 && haversineDistance(pos, {
+      lat: coords[coords.length - 1][0], lng: coords[coords.length - 1][1],
+    }) < 30,
     isOffRoute: bestDist > 65,
   };
 }

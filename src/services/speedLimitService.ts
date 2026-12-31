@@ -246,6 +246,7 @@ export async function lookupRoadSpeedLimit(
     };
   }
 
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return null;
   const { signal, cleanup } = linkTimeout(4000, externalSignal);
   try {
     const canProxy = typeof window !== 'undefined' && /^https?:$/.test(window.location.protocol);

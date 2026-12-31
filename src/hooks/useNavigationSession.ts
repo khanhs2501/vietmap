@@ -15,7 +15,7 @@ import type {
 } from '../types/map';
 import { calculateRoutes } from '../services/routingService';
 import { formatVnd } from '../services/tollService';
-import { COMMUNITY_REPORT_LABELS } from '../services/communityService';
+import { COMMUNITY_REPORT_LABELS } from '../data/reportLabels';
 import { formatDistance, haversineDistance } from '../utils/formatters';
 import {
   filterSignsAlongRoute,
@@ -36,6 +36,7 @@ interface UseNavigationSessionParams {
   isDirectionsView: boolean;
   travelMode: TravelMode;
   avoidHighways: boolean;
+  avoidTolls: boolean;
   resolvedWaypoints: Array<Waypoint & { place: Place }>;
   gpsLiveFix: LiveGpsFix | null;
   allSpeedSigns: SpeedSign[];
@@ -62,6 +63,7 @@ export function useNavigationSession({
   isDirectionsView,
   travelMode,
   avoidHighways,
+  avoidTolls,
   resolvedWaypoints,
   gpsLiveFix,
   allSpeedSigns,
@@ -103,7 +105,7 @@ export function useNavigationSession({
     sig: '',
     items: [],
   });
-  const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
+
   const arrivedAnnouncedRef = useRef(false);
 
   const isNavigating = navigationMode !== 'off';
@@ -135,7 +137,7 @@ export function useNavigationSession({
       travelMode === 'walking' ? 2.2 : travelMode === 'cycling' ? 5.5 : 11.5;
     const tickMs = 250;
 
-    const initial = interpolateAlongRoute(activeRoute.coordinates, 0);
+    const initial = interpolateAlongRoute(activeRoute.coordinates, simDistanceRef.current);
     setSimulatedFix({
       lat: initial.point.lat,
       lng: initial.point.lng,
@@ -293,7 +295,7 @@ export function useNavigationSession({
             : booth.feeVnd !== null
               ? `phí dự kiến khoảng ${formatVnd(booth.feeVnd)}`
               : 'thu phí ETC';
-        addToast('info', `Sắp đến ${booth.name} cách ${formatDistance(dist)} — ${feeText}.`);
+        addToast('warning', `Sắp đến ${booth.name} cách ${formatDistance(dist)} — ${feeText}.`);
         if (voiceEnabled && !alertMuted) {
           speakVietnamese(
             booth.boothRole === 'entry'
@@ -314,7 +316,9 @@ export function useNavigationSession({
   useEffect(() => {
     if (!isNavigating || !voiceEnabled || !navProgress || !currentNavStep) return;
 
-    if (navProgress.isArrived && !arrivedAnnouncedRef.current) {
+    if (navProgress.isOffRoute) return;
+    if (navProgress.isArrived) {
+      if (arrivedAnnouncedRef.current) return;
       arrivedAnnouncedRef.current = true;
       speakVietnamese('Bạn đã đến nơi. Chúc bạn thượng lộ bình an.', 'arrive');
       return;
@@ -380,7 +384,7 @@ export function useNavigationSession({
     );
     offRouteStreakRef.current = streak;
 
-    if (!shouldReroute || rerouting || resolvedWaypoints.length < 2) {
+    if (!navigator.onLine || !shouldReroute || rerouting || resolvedWaypoints.length < 2) {
       return;
     }
     const now = Date.now();
@@ -396,7 +400,6 @@ export function useNavigationSession({
     const controller = new AbortController();
     rerouteAbortRef.current = controller;
     setRerouting(true);
-    addToast('info', 'Bạn đã đi lệch lộ trình — đang tính lại đường mới...');
     if (voiceEnabled && !alertMuted) speakVietnamese('Đang tính lại lộ trình.', 'reroute');
 
     calculateRoutes(
@@ -406,7 +409,8 @@ export function useNavigationSession({
       ],
       travelMode,
       controller.signal,
-      { avoidHighways: travelMode === 'driving' && avoidHighways },
+      { avoidHighways: travelMode === 'driving' && avoidHighways,
+        avoidTolls: travelMode === 'driving' && avoidTolls },
     )
       .then((nextRoutes) => {
         if (controller.signal.aborted) return;
@@ -415,7 +419,9 @@ export function useNavigationSession({
           return;
         }
         if (nextRoutes.length > 0) {
-          if (travelMode === 'driving' && nextRoutes[0].provider === 'OSRM') {
+          if (travelMode === 'driving' && avoidTolls && nextRoutes[0].hasToll !== false) {
+            addToast('warning', 'Tuyến mới có thể đi qua trạm thu phí.');
+          } else if (travelMode === 'driving' && nextRoutes[0].provider === 'OSRM') {
             addToast('warning', 'Đã chuyển sang tuyến dự phòng OSRM.');
           }
           rerouteLegOffsetRef.current = nextLegOffset;
@@ -448,6 +454,7 @@ export function useNavigationSession({
     currentNavStep?.legIndex,
     travelMode,
     avoidHighways,
+    avoidTolls,
     voiceEnabled,
     alertMuted,
     rerouteLegOffsetRef,
@@ -473,47 +480,41 @@ export function useNavigationSession({
 
   // Screen Wake Lock during navigation (re-acquires on tab return)
   useEffect(() => {
-    if (!isNavigating) {
-      if (wakeLockRef.current) {
-        void wakeLockRef.current.release().catch(() => {});
-        wakeLockRef.current = null;
+    if (!isNavigating || !navigator.wakeLock) return;
+    let active = true;
+    let pending = false;
+    let lock: WakeLockSentinel | undefined;
+    const acquire = async () => {
+      if (document.hidden || pending || (lock && !lock.released)) return;
+      pending = true;
+      try {
+        const next = await navigator.wakeLock.request('screen');
+        if (!active || document.hidden) await next.release();
+        else lock = next;
+      } catch {
+        // Power saving settings can deny wake lock.
+      } finally {
+        pending = false;
       }
-      return;
-    }
-    const nav = navigator as Navigator & {
-      wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
     };
-    const requestWakeLock = () => {
-      if (!nav.wakeLock || document.hidden) return;
-      nav.wakeLock
-        .request('screen')
-        .then((lock) => {
-          wakeLockRef.current = lock;
-        })
-        .catch(() => {});
-    };
-    requestWakeLock();
-    const onVisibilityChange = () => {
-      if (!document.hidden) requestWakeLock();
-    };
-    document.addEventListener('visibilitychange', onVisibilityChange);
+    void acquire();
+    document.addEventListener('visibilitychange', acquire);
     return () => {
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-      if (wakeLockRef.current) {
-        void wakeLockRef.current.release().catch(() => {});
-        wakeLockRef.current = null;
-      }
+      active = false;
+      document.removeEventListener('visibilitychange', acquire);
+      void lock?.release().catch(() => {});
     };
   }, [isNavigating]);
 
   const startNavigation = useCallback(
     (mode: 'gps' | 'simulate') => {
-      if (!activeRoute) return;
+      if (!activeRoute || resolvedWaypoints.length < 2) return;
       unlockAudio();
       requestCompassPermission();
       rerouteLegOffsetRef.current = 0;
       loggedCurrentOffRouteRef.current = false;
       offRouteStreakRef.current = 0;
+      lastRerouteAtRef.current = 0;
       spokenKeysRef.current.clear();
       alertedCamerasRef.current.clear();
       alertedTollsRef.current.clear();
@@ -527,20 +528,13 @@ export function useNavigationSession({
         setCameraPerspective('3d-third');
       }
       setNavigationMode(mode);
-      if (mode === 'gps') {
-        addToast('success', 'Đã bật định vị tuyến đường liên tục (bám tim đường + chống nhảy GPS).');
-      } else {
-        addToast(
-          'info',
-          'Đang chạy mô phỏng. Bạn có thể đổi tốc độ 1x/2x/3x và góc nhìn trong mục Lớp bản đồ.',
-        );
-      }
       if (voiceEnabled && activeRoute.steps[0]) {
         speakVietnamese(`Bắt đầu dẫn đường. ${activeRoute.steps[0].instruction}`, 'turn');
       }
     },
     [
       activeRoute,
+      resolvedWaypoints,
       requestCompassPermission,
       rerouteLegOffsetRef,
       onClearTransientUi,
@@ -548,7 +542,6 @@ export function useNavigationSession({
       cameraPerspective,
       setCameraPerspective,
       voiceEnabled,
-      addToast,
     ],
   );
 

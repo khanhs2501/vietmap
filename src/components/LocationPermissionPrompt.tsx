@@ -4,6 +4,7 @@ import type { LocationPermissionState } from '../hooks/useGeolocation';
 interface LocationPermissionPromptProps {
   permissionState: LocationPermissionState;
   loading: boolean;
+  error?: string | null;
   onRequestLocation: () => void;
   onDismiss: () => void;
   isDark?: boolean;
@@ -12,6 +13,7 @@ interface LocationPermissionPromptProps {
 export default function LocationPermissionPrompt({
   permissionState,
   loading,
+  error,
   onRequestLocation,
   onDismiss,
   isDark = false,
@@ -61,7 +63,7 @@ export default function LocationPermissionPrompt({
               ? 'Trình duyệt điện thoại chỉ cấp quyền GPS trên HTTPS. Hãy truy cập https://vietmap.cloud.run.'
               : isDenied
                 ? 'Hãy kiểm tra cả quyền Vị trí của trình duyệt (AA / Ổ khóa) và bật Dịch vụ vị trí (GPS) trong Cài đặt điện thoại. Nếu mở từ Zalo/Facebook, hãy mở trực tiếp bằng Safari hoặc Chrome rồi nhấn Thử lại.'
-                : 'Cho phép truy cập GPS để định vị, xem tốc độ thực tế và dẫn đường 3D chính xác.'}
+                : error ?? 'Cho phép truy cập GPS để định vị, xem tốc độ thực tế và dẫn đường 3D chính xác.'}
           </p>
         </div>
 

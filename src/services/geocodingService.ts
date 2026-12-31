@@ -437,9 +437,10 @@ export function parseSmartLocationInput(
 
   // 3) DMS format e.g. 21°01'42.6"N 105°51'15.0"E
   const dmsMatch = trimmed.match(
-    /(\d{1,2})\s*[°d]\s*(\d{1,2})\s*['’m]\s*(\d{1,2}(?:\.\d+)?)\s*["”s]?\s*([NS])\s*[,;\s]\s*(\d{1,3})\s*[°d]\s*(\d{1,2})\s*['’m]\s*(\d{1,2}(?:\.\d+)?)\s*["”s]?\s*([EW])/i,
+    /(\d{1,2})\s*[°d]\s*(\d{1,2})\s*['’′m]\s*(\d{1,2}(?:\.\d+)?)\s*["”″s]?\s*([NS])\s*[,;\s]\s*(\d{1,3})\s*[°d]\s*(\d{1,2})\s*['’′m]\s*(\d{1,2}(?:\.\d+)?)\s*["”″s]?\s*([EW])/i,
   );
   if (dmsMatch) {
+    if ([2, 3, 6, 7].some(i => Number(dmsMatch[i]) >= 60)) return null;
     const lat = dmsToDecimal(dmsMatch[1], dmsMatch[2], dmsMatch[3], dmsMatch[4]);
     const lng = dmsToDecimal(dmsMatch[5], dmsMatch[6], dmsMatch[7], dmsMatch[8]);
     if (isValidLatLng(lat, lng)) {
@@ -859,35 +860,38 @@ async function fetchNominatimSearch(
   return data.map(nominatimItemToPlace);
 }
 
+export function coordinatePlace(input: string): Place | null {
+  const parsedLoc = parseSmartLocationInput(input);
+  if (!parsedLoc) return null;
+  return {
+    id: `coord_${parsedLoc.lat.toFixed(6)}_${parsedLoc.lng.toFixed(6)}`,
+    name: parsedLoc.label
+      ? `${parsedLoc.label} (${formatCoords(parsedLoc.lat, parsedLoc.lng, 5)})`
+      : `Tọa độ ${formatCoords(parsedLoc.lat, parsedLoc.lng, 5)}`,
+    address: formatCoords(parsedLoc.lat, parsedLoc.lng),
+    lat: parsedLoc.lat,
+    lng: parsedLoc.lng,
+    category: 'Tọa độ',
+  };
+}
+
 export async function searchPlaces(
   query: string,
   biasCenter?: LatLng,
   externalSignal?: AbortSignal,
   bounds?: MapBounds,
+  mode: 'suggest' | 'submit' = 'submit',
 ): Promise<Place[]> {
   const trimmed = query.trim();
   if (trimmed.length < 2) return [];
 
   // 1) Smart coordinates / Google Maps URL / DMS parser
-  const parsedLoc = parseSmartLocationInput(trimmed);
-  if (parsedLoc) {
-    return [
-      {
-        id: `coord_${parsedLoc.lat.toFixed(6)}_${parsedLoc.lng.toFixed(6)}`,
-        name: parsedLoc.label
-          ? `${parsedLoc.label} (${formatCoords(parsedLoc.lat, parsedLoc.lng, 5)})`
-          : `Tọa độ ${formatCoords(parsedLoc.lat, parsedLoc.lng, 5)}`,
-        address: formatCoords(parsedLoc.lat, parsedLoc.lng),
-        lat: parsedLoc.lat,
-        lng: parsedLoc.lng,
-        category: 'Tọa độ',
-      },
-    ];
-  }
+  const location = coordinatePlace(trimmed);
+  if (location) return [location];
 
   // 2) Natural Vietnamese "gần đây" intent search (e.g. "cây xăng gần đây")
   const nearbyIntent = detectNearbyIntent(trimmed);
-  if (nearbyIntent && (bounds || biasCenter)) {
+  if (mode === 'submit' && nearbyIntent && (bounds || biasCenter)) {
     const center = biasCenter ?? {
       lat: (bounds!.north + bounds!.south) / 2,
       lng: (bounds!.east + bounds!.west) / 2,
@@ -907,14 +911,30 @@ export async function searchPlaces(
     return nearbyPlaces.slice(0, 10);
   }
 
-  const cacheKey = `${stripVietnameseDiacritics(trimmed)}|${biasCenter ? `${biasCenter.lat.toFixed(2)},${biasCenter.lng.toFixed(2)}` : 'none'}`;
+  const cacheKey = `${mode}|${stripVietnameseDiacritics(trimmed)}|${biasCenter ? `${biasCenter.lat.toFixed(2)},${biasCenter.lng.toFixed(2)}` : 'none'}`;
   const cached = searchCache.get(cacheKey);
   if (cached) return cached;
 
   const expanded = expandVietnameseQuery(trimmed);
   const localMatches = searchPopularVietnamPlaces(trimmed);
 
-  // 3) Parallel dual-engine lookup: Photon + Nominatim (Vietnam priority)
+  // Public Nominatim does not permit autocomplete. Only query it on explicit submission.
+  if (mode === 'suggest') {
+    const request = linkAbortSignals(3200, externalSignal);
+    try {
+      const results = await fetchPhotonSearch(expanded, biasCenter, request.signal);
+      const ranked = rankAndDedupePlaces([...localMatches, ...results], trimmed, biasCenter).slice(0, 10);
+      if (ranked.length) setCache(cacheKey, ranked);
+      return ranked;
+    } catch {
+      if (externalSignal?.aborted) throw new GeocodingError('ABORTED', 'Đã hủy tìm kiếm.');
+      if (localMatches.length) return localMatches;
+      throw new GeocodingError('NETWORK', 'Không tải được gợi ý. Nhấn Enter để tìm lại.');
+    } finally {
+      request.cleanup();
+    }
+  }
+
   const photonAbort = linkAbortSignals(3200, externalSignal);
   const nomAbort = linkAbortSignals(4200, externalSignal);
 
@@ -1237,7 +1257,7 @@ export async function searchPlacesAlongRoute(
   }
 
   // Split route into up to 3 evenly sampled corridor bounding boxes
-  const chunkCount = Math.min(3, Math.max(1, Math.ceil(route.distance / 45_000)));
+  const chunkCount = Math.min(3, coords.length - 1, Math.max(1, Math.ceil(route.distance / 45_000)));
   const chunkLen = Math.max(1, Math.floor((coords.length - 1) / chunkCount));
   const bboxes: string[] = [];
   const pad = 0.01; // ~1.1km search envelope around each corridor segment
@@ -1277,7 +1297,7 @@ export async function searchPlacesAlongRoute(
     .join('');
   const query = `[out:json][timeout:8];(${queryParts});out body center 45;`;
   const elements = await queryOverpass<OverpassPoiRaw>(query, 8000, externalSignal);
-  if (!elements) return [];
+  if (!elements) throw new GeocodingError('NETWORK', 'Chưa thể tìm điểm dừng.');
 
   const deduped = new Map<string, CorridorPoi>();
   for (const el of elements) {

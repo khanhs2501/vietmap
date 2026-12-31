@@ -19,6 +19,8 @@ export function useToast() {
 
   const addToast = useCallback(
     (type: ToastType, message: string, durationMs?: number) => {
+      // The navigation HUD is reserved for warnings and errors.
+      if (type === 'info' || type === 'success') return;
       const id = generateId('toast');
       const ttl = durationMs ?? (type === 'error' ? 5500 : 4000);
 

@@ -43,11 +43,9 @@ import type {
   VehicleTollGroup,
   Waypoint,
 } from '../types/map';
-import { useDebounce } from '../hooks/useDebounce';
+import { usePlaceSearch } from '../hooks/usePlaceSearch';
 import {
   CORRIDOR_POI_CATEGORIES,
-  GeocodingError,
-  searchPlaces,
   stripVietnameseDiacritics,
 } from '../services/geocodingService';
 import { formatVnd, VEHICLE_TOLL_GROUPS } from '../services/tollService';
@@ -87,6 +85,8 @@ interface DirectionsPanelProps {
   waypoints: Waypoint[];
   travelMode: TravelMode;
   avoidHighways: boolean;
+  avoidTolls: boolean;
+  onToggleAvoidTolls: () => void;
   tollBooths?: RouteTollBooth[];
   vehicleTollGroup?: VehicleTollGroup;
   onChangeVehicleTollGroup?: (group: VehicleTollGroup) => void;
@@ -98,7 +98,9 @@ interface DirectionsPanelProps {
   onAddCorridorStop?: (place: Place) => void;
   offlineSaved?: boolean;
   downloadingOffline?: boolean;
-  offlineProgress?: { done: number; total: number } | null;
+  offlineSavedAt?: number;
+  corridorError?: string | null;
+  saveError?: string | null;
   onDownloadOffline?: () => void;
   routes: RouteOption[];
   selectedRouteIndex: number;
@@ -111,6 +113,7 @@ interface DirectionsPanelProps {
   history?: Place[];
   mapPickTarget: MapPickTarget;
   locatingGps: boolean;
+  gpsError?: string | null;
   onClose: () => void;
   onChangeMode: (mode: TravelMode) => void;
   onToggleAvoidHighways: () => void;
@@ -131,7 +134,6 @@ interface DirectionsPanelProps {
   onToggleSavedRoute?: () => void;
   onShareRoute: () => void;
   onRetryRoute: () => void;
-  onNotifyError: (msg: string) => void;
   isDark?: boolean;
 }
 
@@ -204,7 +206,6 @@ interface WaypointInputRowProps {
   onDrop: (e: React.DragEvent<HTMLDivElement>) => void;
   onDragEnd: () => void;
   onRemove?: () => void;
-  onNotifyError: (msg: string) => void;
   isDark: boolean;
 }
 
@@ -233,18 +234,17 @@ function WaypointInputRow({
   onDrop,
   onDragEnd,
   onRemove,
-  onNotifyError,
   isDark,
 }: WaypointInputRowProps) {
   const [focused, setFocused] = useState(false);
-  const [suggestions, setSuggestions] = useState<Place[]>([]);
-  const [searching, setSearching] = useState(false);
   const [handleActive, setHandleActive] = useState(false);
   const rowRef = useRef<HTMLDivElement>(null);
 
   const shouldSearch =
     focused && waypoint.label.trim().length >= 2 && waypoint.place?.name !== waypoint.label;
-  const debouncedInput = useDebounce(shouldSearch ? waypoint.label : '', 400);
+  const { results: suggestions, loading: searching, error, submit } = usePlaceSearch(
+    shouldSearch ? waypoint.label : '', mapCenter, mapBounds,
+  );
 
   const localMatches = useMemo(() => {
     const q = stripVietnameseDiacritics(waypoint.label);
@@ -279,35 +279,6 @@ function WaypointInputRow({
     return () => document.removeEventListener('mousedown', onOutside);
   }, []);
 
-  useEffect(() => {
-    const q = debouncedInput.trim();
-    if (q.length < 2) {
-      setSuggestions([]);
-      setSearching(false);
-      return;
-    }
-
-    const controller = new AbortController();
-    setSearching(true);
-
-    searchPlaces(q, mapCenter, controller.signal, mapBounds ?? undefined)
-      .then((res) => {
-        if (controller.signal.aborted) return;
-        setSuggestions(res.slice(0, 6));
-        setSearching(false);
-      })
-      .catch((err: unknown) => {
-        if (controller.signal.aborted) return;
-        setSuggestions([]);
-        setSearching(false);
-        if (err instanceof GeocodingError && err.code !== 'ABORTED') {
-          onNotifyError(err.message);
-        }
-      });
-
-    return () => controller.abort();
-  }, [debouncedInput, mapCenter.lat.toFixed(2), mapCenter.lng.toFixed(2), mapBounds, onNotifyError]);
-
   const isOrigin = index === 0;
   const isDest = index === total - 1;
   const badgeText = getWaypointLabel(index, total);
@@ -325,7 +296,7 @@ function WaypointInputRow({
 
   const dedupedRemoteSuggestions = useMemo(() => {
     const localIds = new Set(localMatches.map((m) => m.place.id));
-    return suggestions.filter((s) => !localIds.has(s.id));
+    return suggestions.filter((s) => !localIds.has(s.id)).slice(0, 6);
   }, [localMatches, suggestions]);
 
   return (
@@ -395,6 +366,22 @@ function WaypointInputRow({
             if (waypoint.place) onSelectPlace(null);
             setFocused(true);
           }}
+          aria-label={placeholder}
+          enterKeyHint="search"
+          onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing) return;
+            if (event.key === 'Escape') {
+              setFocused(false);
+              event.currentTarget.blur();
+            }
+            if (event.key !== 'Enter' || !shouldSearch) return;
+            event.preventDefault();
+            const place = localMatches[0]?.place ?? dedupedRemoteSuggestions[0];
+            if (!place) return submit();
+            onSelectPlace(place);
+            setFocused(false);
+            event.currentTarget.blur();
+          }}
           placeholder={placeholder}
           className={`flex-1 min-w-0 bg-transparent text-xs sm:text-sm outline-none placeholder:text-slate-400 ${
             isDark ? 'text-slate-100' : 'text-slate-800'
@@ -410,7 +397,6 @@ function WaypointInputRow({
             onClick={() => {
               onLabelChange('');
               onSelectPlace(null);
-              setSuggestions([]);
             }}
             className={`p-1 rounded-full transition-colors cursor-pointer shrink-0 ${
               isDark ? 'text-slate-400 hover:text-slate-100' : 'text-slate-400 hover:text-slate-700'
@@ -614,11 +600,10 @@ function WaypointInputRow({
           {!searching &&
             shouldSearch &&
             localMatches.length === 0 &&
-            dedupedRemoteSuggestions.length === 0 &&
-            debouncedInput.trim().length >= 2 && (
-              <p className="px-3 py-2.5 text-xs text-slate-400 text-center">
-                Không tìm thấy gợi ý phù hợp.
-              </p>
+            dedupedRemoteSuggestions.length === 0 && (
+              <button type="button" onClick={submit} className="w-full px-3 py-3 text-xs text-blue-600 dark:text-blue-300">
+                {error ?? 'Tìm thêm địa điểm'}
+              </button>
             )}
         </div>
       )}
@@ -630,6 +615,8 @@ export default function DirectionsPanel({
   waypoints,
   travelMode,
   avoidHighways,
+  avoidTolls,
+  onToggleAvoidTolls,
   tollBooths = [],
   vehicleTollGroup = 1,
   onChangeVehicleTollGroup,
@@ -641,13 +628,16 @@ export default function DirectionsPanel({
   onAddCorridorStop,
   offlineSaved = false,
   downloadingOffline = false,
-  offlineProgress = null,
+  offlineSavedAt,
+  corridorError,
+  saveError,
   onDownloadOffline,
   routes,
   selectedRouteIndex,
   activeStepId,
   loadingRoute,
   routeError,
+  gpsError,
   mapCenter,
   mapBounds = null,
   favorites = [],
@@ -674,7 +664,6 @@ export default function DirectionsPanel({
   onToggleSavedRoute,
   onShareRoute,
   onRetryRoute,
-  onNotifyError,
   isDark = false,
 }: DirectionsPanelProps) {
   const [dragIndex, setDragIndex] = useState<number | null>(null);
@@ -687,6 +676,7 @@ export default function DirectionsPanel({
     () => (activeRoute ? estimateTrafficAdjustedEta(activeRoute, travelMode, communityReports) : null),
     [activeRoute, travelMode, communityReports],
   );
+  const fastestSeconds = Math.min(...routes.map(route => route.duration));
   const hasResultsOrError = Boolean(activeRoute) || Boolean(routeError);
 
   useEffect(() => {
@@ -694,6 +684,15 @@ export default function DirectionsPanel({
       resultsRef.current?.scrollIntoView({ block: 'start' });
     }
   }, [hasResultsOrError]);
+
+  useEffect(() => {
+    const strip = scrollContainerRef.current?.querySelector('[aria-label="So sánh các tuyến"]');
+    const selected = strip?.querySelector<HTMLElement>('[aria-pressed="true"]');
+    if (strip && selected) {
+      strip.scrollLeft += selected.getBoundingClientRect().left - strip.getBoundingClientRect().left
+        - (strip.clientWidth - selected.offsetWidth) / 2;
+    }
+  }, [selectedRouteIndex]);
 
   const activeStepIdx = activeRoute
     ? activeRoute.steps.findIndex((s) => s.id === activeStepId)
@@ -765,65 +764,31 @@ export default function DirectionsPanel({
           </div>
         </div>
 
-        {/* Driving avoid-highways toggle */}
         {travelMode === 'driving' && (
-          <div className="mb-2.5">
-            <button
-              id="avoid-highways-toggle"
-              type="button"
-              role="switch"
-              aria-checked={avoidHighways}
-              onClick={onToggleAvoidHighways}
-              className={`w-full flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-xl border text-left transition-colors cursor-pointer ${
-                avoidHighways
-                  ? isDark
-                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
-                    : 'bg-emerald-50/90 border-emerald-300 text-emerald-900'
-                  : isDark
-                    ? 'bg-slate-800/50 border-slate-700/80 text-slate-300 hover:bg-slate-800'
-                    : 'bg-slate-50/90 border-slate-200/90 text-slate-700 hover:bg-slate-100'
-              }`}
-            >
-              <div className="flex items-center gap-2 min-w-0">
-                <Ban
-                  className={`w-3.5 h-3.5 shrink-0 ${
-                    avoidHighways
-                      ? isDark
-                        ? 'text-emerald-400'
-                        : 'text-emerald-600'
-                      : 'text-slate-400'
-                  }`}
-                />
-                <div className="min-w-0">
-                  <p className="text-xs font-semibold leading-tight">Tránh đường cao tốc</p>
-                  {avoidHighways && (
-                    <p
-                      className={`text-[10px] leading-tight mt-0.5 ${
-                        isDark ? 'text-emerald-300/80' : 'text-emerald-700'
-                      }`}
-                    >
-                      Ưu tiên quốc lộ &amp; đường nội đô
-                    </p>
-                  )}
-                </div>
-              </div>
-              <span
-                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
-                  avoidHighways
-                    ? 'bg-emerald-600'
-                    : isDark
-                      ? 'bg-slate-600'
-                      : 'bg-slate-300'
+          <div className="mb-2.5 grid grid-cols-2 gap-2">
+            {[
+              { id: 'highways', label: 'Tránh cao tốc', active: avoidHighways, toggle: onToggleAvoidHighways },
+              { id: 'tolls', label: 'Tránh thu phí', active: avoidTolls, toggle: onToggleAvoidTolls },
+            ].map(({ id, label, active, toggle }) => (
+              <button
+                key={id}
+                id={'avoid-' + id + '-toggle'}
+                type="button"
+                role="switch"
+                aria-checked={active}
+                onClick={toggle}
+                className={`flex min-h-11 items-center justify-center gap-1.5 px-2 rounded-xl border text-xs font-semibold cursor-pointer ${
+                  active ? 'bg-emerald-700 border-emerald-700 text-white'
+                    : isDark ? 'bg-slate-800 border-slate-700 text-slate-200'
+                      : 'bg-slate-50 border-slate-200 text-slate-700'
                 }`}
-                aria-hidden="true"
               >
-                <span
-                  className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
-                    avoidHighways ? 'translate-x-4.5' : 'translate-x-1'
-                  }`}
-                />
-              </span>
-            </button>
+                <Ban size={14} /> {label}
+                <span aria-hidden="true" className={`h-4 w-7 shrink-0 rounded-full p-0.5 ${active ? 'bg-emerald-950/60' : 'bg-slate-400'}`}>
+                  <span className={`block rounded-full size-3 bg-white transition-transform ${active ? 'translate-x-3' : ''}`} />
+                </span>
+              </button>
+            ))}
           </div>
         )}
 
@@ -896,7 +861,6 @@ export default function DirectionsPanel({
                     setDragOverIndex(null);
                   }}
                   onRemove={waypoints.length > 2 ? () => onRemoveWaypoint(wp.id) : undefined}
-                  onNotifyError={onNotifyError}
                   isDark={isDark}
                 />
               );
@@ -956,18 +920,14 @@ export default function DirectionsPanel({
                   ? 'text-emerald-600 dark:text-emerald-300'
                   : 'text-slate-600 dark:text-slate-300 hover:text-blue-600'
               }`}
-              title="Tải sẵn tuyến và bản đồ dọc hành lang để dùng khi mất sóng"
+              title="Lưu lộ trình, chỉ dẫn và các cảnh báo hiện có trên máy"
             >
               {downloadingOffline ? (
                 <Loader2 size={13} className="animate-spin" />
               ) : (
                 <Download size={13} />
               )}
-              {downloadingOffline && offlineProgress
-                ? `${offlineProgress.done}/${offlineProgress.total}`
-                : offlineSaved
-                  ? 'Đã tải offline'
-                  : 'Tải offline'}
+              {downloadingOffline ? 'Đang lưu…' : offlineSaved ? 'Đã lưu offline' : 'Lưu offline'}
             </button>
           )}
 
@@ -985,8 +945,12 @@ export default function DirectionsPanel({
             </button>
           )}
         </div>
-        <p className={`mt-1.5 pl-9 text-[10px] ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
-          Kéo thả hoặc nhấn ↑↓ để đổi thứ tự điểm đi, dừng, đến
+        {gpsError && <p role="alert" className="text-xs text-rose-600 dark:text-rose-300">{gpsError}</p>}
+        {saveError && <p role="alert" className="text-xs text-rose-600 dark:text-rose-300">{saveError}</p>}
+        <p className="mt-1 text-xs opacity-80">
+          {waypoints.some(w => !w.place)
+            ? 'Nhập địa chỉ, tọa độ hoặc chọn trên bản đồ cho từng điểm.'
+            : 'Kéo thả hoặc nhấn ↑↓ để đổi thứ tự các điểm.'}
         </p>
       </div>
 
@@ -1081,15 +1045,83 @@ export default function DirectionsPanel({
               </div>
 
               <p className={`text-xs mt-0.5 truncate ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
-                Qua {activeRoute.summary}
+                {activeRoute.summary.startsWith('Tuyến') ? activeRoute.summary : 'Qua ' + activeRoute.summary}
               </p>
+              {travelMode === 'driving' && avoidTolls && (
+                <p role="status" className="text-xs font-medium mt-1.5">
+                  {activeRoute.hasToll || tollBooths.length > 0
+                    ? 'Tuyến này vẫn có trạm thu phí.'
+                    : activeRoute.hasToll === false
+                      ? 'Chưa ghi nhận trạm thu phí trên tuyến.'
+                      : 'Chưa xác minh được tuyến tránh thu phí.'}
+                </p>
+              )}
+              {routes.length > 1 && (
+                <div role="group" aria-label="So sánh các tuyến" className="flex gap-2 mt-2 overflow-x-auto map-scroll pb-1">
+                  {routes.map((route, index) => {
+                    const selected = index === selectedRouteIndex;
+                    const delay = route.duration - fastestSeconds;
+                    return (
+                      <button
+                        key={route.id}
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() => onSelectRoute(index)}
+                        className={`min-w-32 flex-1 rounded-xl border px-2.5 py-2 text-left text-xs transition-colors cursor-pointer ${
+                          selected
+                            ? 'border-blue-600 bg-blue-600 text-white'
+                            : isDark ? 'border-slate-600 bg-slate-800' : 'border-slate-200 bg-white'
+                        }`}
+                      >
+                        <span className="block font-bold">{formatDuration(route.duration)}</span>
+                        <span className="block mt-0.5">{formatDistance(route.distance)} · {delay > 0 ? '+' + formatDuration(delay) : 'Nhanh nhất'}</span>
+                        <span className="block truncate mt-0.5 opacity-90">{route.summary}</span>
+                        {(route.hasToll || route.hasFerry) && (
+                          <span className="block font-semibold mt-1">{[route.hasToll && 'Thu phí', route.hasFerry && 'Phà'].filter(Boolean).join(' · ')}</span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              <div className="flex items-center gap-2 mt-3">
+                <button
+                  id="start-navigation-btn"
+                  type="button"
+                  onClick={onStartNavigation}
+                  className="flex-1 flex items-center justify-center gap-1.5 min-h-11 py-2.5 px-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold shadow-sm transition-colors cursor-pointer"
+                >
+                  <Navigation className="w-4 h-4 fill-white/20" />
+                  Dẫn đường
+                </button>
+                <button
+                  id="simulate-route-btn"
+                  type="button"
+                  onClick={onStartSimulation}
+                  className={`flex items-center justify-center gap-1.5 min-h-11 py-2.5 px-3 rounded-xl border text-xs font-bold transition-colors cursor-pointer ${
+                    isDark
+                      ? 'border-slate-700 bg-slate-800 text-slate-100 hover:bg-slate-700'
+                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                  }`}
+                  title="Chạy thử hành trình để kiểm tra dẫn đường, tốc độ & cảnh báo"
+                >
+                  <Play className="w-3.5 h-3.5 text-blue-600 fill-blue-600" />
+                  Mô phỏng
+                </button>
+              </div>
+              {offlineSavedAt && (
+                <div role="status" className="mt-2 rounded-lg bg-amber-100 px-3 py-2 text-xs text-amber-950">
+                  Tuyến lưu ngày {new Date(offlineSavedAt).toLocaleDateString('vi-VN')}. Cần mạng để tính lại đường.
+                  <button type="button" onClick={onRetryRoute} className="ml-2 underline font-bold">Cập nhật</button>
+                </div>
+              )}
               {trafficEta && (trafficEta.isRushHour || trafficEta.corridorIncidents.length > 0) ? (
                 <p
                   className={`mt-1.5 text-[11px] font-semibold rounded-lg px-2.5 py-1.5 ${
                     isDark ? 'bg-amber-500/15 text-amber-200' : 'bg-amber-50 text-amber-900 border border-amber-200/80'
                   }`}
                 >
-                  Ước tính thực tế: {formatDuration(trafficEta.minSeconds)} –{' '}
+                  Dự kiến theo khung giờ {formatDuration(trafficEta.minSeconds)} –{' '}
                   {formatDuration(trafficEta.maxSeconds)}
                   {trafficEta.rushLabel ? ` (${trafficEta.rushLabel})` : ''}
                   {trafficEta.corridorIncidents.length > 0
@@ -1098,11 +1130,11 @@ export default function DirectionsPanel({
                 </p>
               ) : (
                 <p className="mt-1 text-xs opacity-75">
-                  Giờ đến dự kiến chưa tính thời gian kẹt xe (ngoài giờ cao điểm).
+                  Giờ đến chưa tính tình trạng giao thông trực tiếp.
                 </p>
               )}
 
-              {travelMode === 'driving' && activeRoute.provider === 'OSRM' && (
+              {!offlineSavedAt && travelMode === 'driving' && activeRoute.provider === 'OSRM' && (
                 <div
                   role="status"
                   className="mt-2 rounded-lg bg-amber-100 px-3 py-2 text-xs text-amber-950"
@@ -1326,6 +1358,7 @@ export default function DirectionsPanel({
                       );
                     })}
                   </div>
+                  {corridorError && <p role="status" className="text-xs my-2">{corridorError}</p>}
                   {corridorCategory && !loadingCorridorPois && corridorPois.length > 0 && (
                     <div
                       className={`mt-1.5 max-h-40 overflow-y-auto map-scroll rounded-xl border divide-y ${
@@ -1358,93 +1391,7 @@ export default function DirectionsPanel({
                 </div>
               )}
 
-              <div className="flex items-center gap-2 mt-3">
-                <button
-                  id="start-navigation-btn"
-                  type="button"
-                  onClick={onStartNavigation}
-                  className="flex-1 flex items-center justify-center gap-1.5 min-h-11 py-2.5 px-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold shadow-sm transition-colors cursor-pointer"
-                >
-                  <Navigation className="w-4 h-4 fill-white/20" />
-                  Dẫn đường
-                </button>
-                <button
-                  id="simulate-route-btn"
-                  type="button"
-                  onClick={onStartSimulation}
-                  className={`flex items-center justify-center gap-1.5 min-h-11 py-2.5 px-3 rounded-xl border text-xs font-bold transition-colors cursor-pointer ${
-                    isDark
-                      ? 'border-slate-700 bg-slate-800 text-slate-100 hover:bg-slate-700'
-                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
-                  }`}
-                  title="Chạy thử hành trình để kiểm tra dẫn đường, tốc độ & cảnh báo"
-                >
-                  <Play className="w-3.5 h-3.5 text-blue-600 fill-blue-600" />
-                  Mô phỏng
-                </button>
-              </div>
             </div>
-
-            {/* Alternative routes selector */}
-            {routes.length > 1 && (
-              <div
-                className={`px-3.5 pt-3 pb-2 border-b space-y-1.5 ${
-                  isDark ? 'border-slate-800' : 'border-slate-100'
-                }`}
-              >
-                <p
-                  className={`text-[11px] font-semibold uppercase tracking-wide ${
-                    isDark ? 'text-slate-400' : 'text-slate-500'
-                  }`}
-                >
-                  Các tuyến đường đề xuất ({routes.length})
-                </p>
-                {routes.map((route, idx) => {
-                  const isSelected = idx === selectedRouteIndex;
-                  return (
-                    <button
-                      key={route.id}
-                      type="button"
-                      onClick={() => onSelectRoute(idx)}
-                      className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl border text-left transition-all cursor-pointer ${
-                        isSelected
-                          ? isDark
-                            ? 'bg-blue-500/15 border-blue-500 text-slate-50'
-                            : 'bg-blue-50/90 border-blue-500 text-slate-900'
-                          : isDark
-                            ? 'bg-slate-800/40 border-slate-700/80 text-slate-300 hover:bg-slate-800'
-                            : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
-                      }`}
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
-                          <span
-                            className={`text-sm font-bold ${
-                              isSelected ? 'text-blue-600 dark:text-blue-400' : ''
-                            }`}
-                          >
-                            {formatDuration(route.duration)}
-                          </span>
-                          <span className="text-xs text-slate-400">•</span>
-                          <span className="text-xs font-semibold">
-                            {formatDistance(route.distance)}
-                          </span>
-                        </div>
-                        <p className={`text-[11px] truncate ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
-                          {idx === 0 ? 'Đề xuất • ' : `Tuyến ${idx + 1} • `}
-                          qua {route.summary}
-                        </p>
-                      </div>
-                      {isSelected && (
-                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-600 text-white shrink-0">
-                          Đang chọn
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
 
             {/* Step touring controls */}
             {activeRoute.steps.length > 0 && (

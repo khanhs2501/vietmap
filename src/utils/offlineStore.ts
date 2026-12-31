@@ -4,8 +4,6 @@ const DB_NAME = 'ban-do-viet-offline-v1';
 const STORE_NAME = 'routes';
 const DB_VERSION = 1;
 
-const memoryFallback = new Map<string, OfflineRoutePack>();
-
 function hasIndexedDb(): boolean {
   return typeof indexedDB !== 'undefined';
 }
@@ -25,28 +23,24 @@ function openDb(): Promise<IDBDatabase> {
 }
 
 export async function saveOfflineRoutePack(pack: OfflineRoutePack): Promise<void> {
-  if (!hasIndexedDb()) {
-    memoryFallback.set(pack.query, pack);
-    return;
-  }
+  if (!hasIndexedDb()) throw new Error('IndexedDB unavailable');
+  const db = await openDb();
   try {
-    const db = await openDb();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       tx.objectStore(STORE_NAME).put(pack);
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
+      tx.onerror = tx.onabort = () => reject(tx.error);
     });
+  } finally {
     db.close();
-  } catch {
-    memoryFallback.set(pack.query, pack);
   }
 }
 
 export async function getOfflineRoutePack(query: string): Promise<OfflineRoutePack | null> {
   if (!query) return null;
   if (!hasIndexedDb()) {
-    return memoryFallback.get(query) ?? null;
+    return null;
   }
   try {
     const db = await openDb();
@@ -57,15 +51,15 @@ export async function getOfflineRoutePack(query: string): Promise<OfflineRoutePa
       req.onerror = () => reject(req.error);
     });
     db.close();
-    return res ?? memoryFallback.get(query) ?? null;
+    return res ?? null;
   } catch {
-    return memoryFallback.get(query) ?? null;
+    return null;
   }
 }
 
 export async function listOfflineRoutePacks(): Promise<OfflineRoutePack[]> {
   if (!hasIndexedDb()) {
-    return Array.from(memoryFallback.values()).sort((a, b) => b.savedAt - a.savedAt);
+    return [];
   }
   try {
     const db = await openDb();
@@ -78,12 +72,11 @@ export async function listOfflineRoutePacks(): Promise<OfflineRoutePack[]> {
     db.close();
     return items.sort((a, b) => b.savedAt - a.savedAt);
   } catch {
-    return Array.from(memoryFallback.values()).sort((a, b) => b.savedAt - a.savedAt);
+    return [];
   }
 }
 
 export async function deleteOfflineRoutePack(query: string): Promise<void> {
-  memoryFallback.delete(query);
   if (!hasIndexedDb()) return;
   try {
     const db = await openDb();
@@ -100,7 +93,6 @@ export async function deleteOfflineRoutePack(query: string): Promise<void> {
 }
 
 export async function clearOfflineRoutePacks(): Promise<void> {
-  memoryFallback.clear();
   if (!hasIndexedDb()) return;
   try {
     const db = await openDb();

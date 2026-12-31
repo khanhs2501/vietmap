@@ -53,7 +53,7 @@ import {
 import { fetchSpeedSignsInBounds, lookupRoadSpeedLimit } from './services/speedLimitService';
 import { VN_CURATED_CAMERAS } from './data/vnCameras';
 import { isWebGLSupported } from './utils/camera3d';
-import { addWaypointStop, removeWaypointAt, reorderWaypoints } from './utils/waypoints';
+import { addWaypointStop, resolveWaypoints, removeWaypointAt, reorderWaypoints } from './utils/waypoints';
 import { formatCoords, generateId, haversineDistance } from './utils/formatters';
 import { buildUrlQuery, parseUrlState, syncUrlState } from './utils/urlSync';
 import { unlockAudio } from './utils/soundAlerts';
@@ -191,6 +191,23 @@ export default function App() {
   // Quick inspect card on long-press empty map spot
   const [quickInspectPlace, setQuickInspectPlace] = useState<Place | null>(null);
   const [loadingQuickInspect, setLoadingQuickInspect] = useState(false);
+  useEffect(() => {
+    if (!loadingQuickInspect || !quickInspectPlace) return;
+    const { lat, lng } = quickInspectPlace;
+    const controller = new AbortController();
+    const { signal } = controller;
+    reverseGeocode(lat, lng, signal)
+      .then((place) => {
+        if (!signal.aborted) setQuickInspectPlace(place);
+      })
+      .catch(() => {
+        if (!signal.aborted) setQuickInspectPlace({ ...quickInspectPlace, address: formatCoords(lat, lng) });
+      })
+      .finally(() => {
+        if (!signal.aborted) setLoadingQuickInspect(false);
+      });
+    return () => controller.abort();
+  }, [loadingQuickInspect, quickInspectPlace]);
 
   // Category exploration state
   const [activeCategory, setActiveCategory] = useState<CategoryItem | null>(null);
@@ -208,6 +225,7 @@ export default function App() {
   const [travelMode, setTravelMode] = useState<TravelMode>(
     initialUrl.directions?.mode ?? 'driving',
   );
+  const [avoidTolls, setAvoidTolls] = useState(Boolean(initialUrl.directions?.avoidTolls));
   const [avoidHighways, setAvoidHighways] = useState<boolean>(() =>
     Boolean(initialUrl.directions?.avoidHighways),
   );
@@ -276,6 +294,7 @@ export default function App() {
     position: userLocation,
     accuracy: userAccuracy,
     loading: locatingGps,
+    error: gpsError,
     permissionState,
     locate,
   } = useGeolocation();
@@ -299,15 +318,17 @@ export default function App() {
   const isDark = activeLayer === 'dark';
 
   const triggerFlyTo = useCallback((lat: number, lng: number, zoom = 16) => {
+    setFitBoundsTarget(null);
     setFlyTarget({ lat, lng, zoom, ts: Date.now() });
   }, []);
 
   const triggerFitBounds = useCallback((bounds: [[number, number], [number, number]]) => {
+    setFlyTarget(null);
     setFitBoundsTarget({ bounds, ts: Date.now() });
   }, []);
 
   const resolvedWaypoints = useMemo(
-    () => waypoints.filter((w): w is Waypoint & { place: Place } => w.place !== null),
+    () => resolveWaypoints(waypoints),
     [waypoints],
   );
 
@@ -322,6 +343,7 @@ export default function App() {
 
   const community = useCommunityReports({
     enabled: showCommunityReports,
+    accountOpen: sidebarView === 'saved' || reportModalOpen,
     favorites,
     savedRoutes,
     onMergeLibrary: handleMergeLibrary,
@@ -335,9 +357,9 @@ export default function App() {
     resolvedWaypoints,
     travelMode,
     avoidHighways,
+    avoidTolls,
     onFitBounds: triggerFitBounds,
     onSetMobileSnap: setMobileSnap,
-    addToast,
   });
 
   // Debounced Overpass speed signs, traffic lights & cameras fetch
@@ -346,7 +368,7 @@ export default function App() {
     showSpeedSigns || showSpeedHud || navModeMirror !== 'off' || (sidebarView === 'directions' && routing.activeRoute !== null);
 
   useEffect(() => {
-    if (!shouldLoadSpeedSigns || !debouncedBounds) {
+    if (!shouldLoadSpeedSigns || !debouncedBounds || !navigator.onLine) {
       if (!shouldLoadSpeedSigns) setSpeedSigns([]);
       return;
     }
@@ -405,9 +427,10 @@ export default function App() {
     isDirectionsView: sidebarView === 'directions',
     travelMode,
     avoidHighways,
+    avoidTolls,
     resolvedWaypoints,
     gpsLiveFix,
-    allSpeedSigns,
+    allSpeedSigns: routing.offlinePack?.signs ?? allSpeedSigns,
     routeTolls: routing.routeTolls,
     communityReports: community.reports,
     voiceEnabled,
@@ -453,37 +476,37 @@ export default function App() {
     }
   }, [permissionState, initialUrl.selectedPlace, initialUrl.directions, locate]);
 
-  // Notify live tracking GPS errors gracefully
+  // Small GPS updates must not cancel a lookup that is still useful.
+  const [lookupPoint, setLookupPoint] = useState<LatLng | null>(null);
   useEffect(() => {
-    if (liveTrackingError) {
-      addToast('warning', liveTrackingError);
+    const point = activeLiveFix ?? userLocation;
+    if (!shouldLoadSpeedSigns || !point) {
+      lastSpeedLookupPosRef.current = null;
+      setLookupPoint(null);
+      return;
     }
-  }, [liveTrackingError, addToast]);
+    const previous = lastSpeedLookupPosRef.current;
+    if (previous && haversineDistance(previous, point) < 40) return;
+    lastSpeedLookupPosRef.current = point;
+    setLookupPoint(point);
+  }, [activeLiveFix, userLocation, shouldLoadSpeedSigns]);
 
-  // Live current road speed limit lookup when moving
+  const lookupSigns = routing.offlinePack?.signs ?? speedSigns;
   useEffect(() => {
-    if (!shouldLoadSpeedSigns) {
+    if (!lookupPoint) {
       setCurrentSpeedLimit(null);
       return;
     }
-    const targetPos: LatLng | null = activeLiveFix ?? userLocation ?? mapCenter;
-    if (!targetPos) return;
-
-    const last = lastSpeedLookupPosRef.current;
-    if (last && haversineDistance(last, targetPos) < 40) return;
-    lastSpeedLookupPosRef.current = targetPos;
-
     const controller = new AbortController();
-    lookupRoadSpeedLimit(targetPos, speedSigns, travelMode, controller.signal)
-      .then((res) => {
-        if (!controller.signal.aborted && res) {
-          setCurrentSpeedLimit(res);
-        }
+    lookupRoadSpeedLimit(lookupPoint, lookupSigns, travelMode, controller.signal)
+      .then((limit) => {
+        if (!controller.signal.aborted) setCurrentSpeedLimit(limit);
       })
-      .catch(() => {});
-
+      .catch(() => {
+        if (!controller.signal.aborted) setCurrentSpeedLimit(null);
+      });
     return () => controller.abort();
-  }, [shouldLoadSpeedSigns, activeLiveFix, userLocation, mapCenter, speedSigns, travelMode]);
+  }, [lookupPoint, lookupSigns, travelMode]);
 
   // Sync URL state (skip replaceState while actively navigating to avoid main-thread stalls)
   useEffect(() => {
@@ -499,6 +522,7 @@ export default function App() {
           ? {
               mode: travelMode,
               avoidHighways: travelMode === 'driving' && avoidHighways ? true : undefined,
+              avoidTolls: travelMode === 'driving' && avoidTolls ? true : undefined,
               waypoints: resolvedWaypoints.map((w) => ({
                 lat: w.place.lat,
                 lng: w.place.lng,
@@ -517,6 +541,7 @@ export default function App() {
     resolvedWaypoints,
     travelMode,
     avoidHighways,
+    avoidTolls,
   ]);
 
   // Global keyboard shortcuts ('/' focuses search, 'Escape' closes overlays)
@@ -685,7 +710,7 @@ export default function App() {
           .then((resolved) => {
             setWaypoints((prev) =>
               prev.map((w) =>
-                w.id === targetWaypointId ? { ...w, label: resolved.name, place: resolved } : w,
+                w.id === targetWaypointId && w.place === place ? { ...w, label: resolved.name, place: resolved } : w,
               ),
             );
           })
@@ -697,24 +722,28 @@ export default function App() {
 
   const handleAddCorridorStop = useCallback(
     (place: Place) => {
-      setWaypoints((prev) => {
-        if (prev.length >= 8) {
-          addToast('warning', 'Đã đạt tối đa 8 điểm dừng trên một lộ trình.');
-          return prev;
-        }
-        const next = [...prev];
-        const insertIdx = Math.max(1, next.length - 1);
-        next.splice(insertIdx, 0, {
-          id: generateId('wp'),
-          label: place.name,
-          place,
-        });
-        return next;
+      const offset = routing.rerouteLegOffsetRef.current + (nav.currentNavStep?.legIndex ?? 0);
+      const fix = isNavigating ? activeLiveFix : null;
+      const origin = fix && {
+        id: generateId('wp'),
+        label: 'Vị trí hiện tại',
+        place: { id: 'current', name: 'Vị trí hiện tại', address: formatCoords(fix.lat, fix.lng), lat: fix.lat, lng: fix.lng },
+      };
+      const points = origin ? [origin, ...waypoints.slice(offset + 1)] : [...waypoints];
+      if (points.length >= 8) {
+        addToast('warning', 'Đã đạt tối đa 8 điểm trên một lộ trình.');
+        return;
+      }
+      // Preview the change from the current fix, keeping all unvisited stops.
+      if (isNavigating) nav.exitNavigation();
+      points.splice(isNavigating ? 1 : points.length - 1, 0, {
+        id: generateId('wp'), label: place.name, place,
       });
+      setWaypoints(points);
       routing.clearCorridor();
-      addToast('success', `Đã thêm điểm dừng "${place.name}".`);
+      setMobileSnap('half');
     },
-    [routing, addToast],
+    [routing, addToast, activeLiveFix, isNavigating, nav, waypoints],
   );
 
   const handleDirectionsFromCoords = useCallback(
@@ -821,7 +850,9 @@ export default function App() {
     reverseGeocode(latlng.lat, latlng.lng)
       .then((resolved) => {
         setWaypoints((prev) =>
-          prev.map((w) => (w.id === waypointId ? { ...w, label: resolved.name, place: resolved } : w)),
+          prev.map((w) => (w.id === waypointId && w.place?.lat === latlng.lat && w.place.lng === latlng.lng
+                ? { ...w, label: resolved.name, place: resolved }
+                : w)),
         );
       })
       .catch(() => {});
@@ -845,15 +876,12 @@ export default function App() {
       lastFollowRef.current = null;
       setFollowMe(true);
       nav.setAutoFollow(true);
-      addToast('success', 'Đã định vị vị trí hiện tại của bạn.');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Không thể truy cập vị trí GPS của bạn.';
-      if (msg.includes('chặn') || permissionState === 'denied') {
-        setLocationPromptDismissed(false);
-      }
+      setLocationPromptDismissed(false);
       addToast('error', msg);
     }
-  }, [locate, permissionState, triggerFlyTo, nav, addToast]);
+  }, [locate, triggerFlyTo, nav, addToast]);
 
   const handleUseCurrentLocationForWaypoint = useCallback(
     async (waypointId: string) => {
@@ -901,7 +929,9 @@ export default function App() {
         reverseGeocode(latlng.lat, latlng.lng)
           .then((resolved) => {
             setWaypoints((prev) =>
-              prev.map((w) => (w.id === targetId ? { ...w, label: resolved.name, place: resolved } : w)),
+              prev.map((w) => (w.id === targetId && w.place?.lat === latlng.lat && w.place.lng === latlng.lng
+                ? { ...w, label: resolved.name, place: resolved }
+                : w)),
             );
           })
           .catch(() => {});
@@ -927,20 +957,6 @@ export default function App() {
         };
         setQuickInspectPlace(temp);
         setLoadingQuickInspect(true);
-        reverseGeocode(latlng.lat, latlng.lng)
-          .then((resolved) => {
-            setQuickInspectPlace((curr) =>
-              curr && curr.lat === latlng.lat && curr.lng === latlng.lng ? resolved : curr,
-            );
-          })
-          .catch(() => {
-            setQuickInspectPlace((curr) =>
-              curr && curr.lat === latlng.lat && curr.lng === latlng.lng
-                ? { ...curr, address: formatCoords(latlng.lat, latlng.lng) }
-                : curr,
-            );
-          })
-          .finally(() => setLoadingQuickInspect(false));
       }
     },
     [mapPickTarget, measurePoints.length, nav.navigationMode],
@@ -995,6 +1011,7 @@ export default function App() {
       directions: {
         mode: travelMode,
         avoidHighways: travelMode === 'driving' && avoidHighways ? true : undefined,
+        avoidTolls: travelMode === 'driving' && avoidTolls ? true : undefined,
         waypoints: resolvedWaypoints.map((w) => ({
           lat: w.place.lat,
           lng: w.place.lng,
@@ -1006,7 +1023,7 @@ export default function App() {
     const ok = await copyTextToClipboard(url);
     if (ok) addToast('success', 'Đã sao chép liên kết chia sẻ lộ trình!');
     else addToast('warning', 'Chưa thể sao chép. Hãy dùng liên kết trên thanh địa chỉ.');
-  }, [resolvedWaypoints, mapCenter, mapZoom, activeLayer, travelMode, avoidHighways, addToast]);
+  }, [resolvedWaypoints, mapCenter, mapZoom, activeLayer, travelMode, avoidHighways, avoidTolls, addToast]);
 
   const handleUseBasicMap = useCallback(() => {
     setCameraPerspective('2d');
@@ -1181,6 +1198,8 @@ export default function App() {
           waypoints={waypoints}
           travelMode={travelMode}
           avoidHighways={avoidHighways}
+          avoidTolls={avoidTolls}
+          onToggleAvoidTolls={() => setAvoidTolls(value => !value)}
           tollBooths={nav.visibleTollBooths}
           vehicleTollGroup={routing.vehicleTollGroup}
           onChangeVehicleTollGroup={routing.setVehicleTollGroup}
@@ -1192,7 +1211,9 @@ export default function App() {
           onAddCorridorStop={handleAddCorridorStop}
           offlineSaved={routing.isCurrentRouteOffline}
           downloadingOffline={routing.downloadingOffline}
-          offlineProgress={routing.offlineProgress}
+          offlineSavedAt={routing.offlinePack?.savedAt}
+          saveError={routing.saveError}
+          corridorError={routing.corridorError}
           onDownloadOffline={() => void routing.downloadCurrentRouteOffline(nav.visibleSpeedSigns)}
           routes={routing.routes}
           selectedRouteIndex={routing.selectedRouteIndex}
@@ -1205,6 +1226,7 @@ export default function App() {
           history={history}
           mapPickTarget={mapPickTarget}
           locatingGps={locatingGps}
+          gpsError={gpsError}
           onClose={() => {
             setSidebarView(selectedPlace ? 'place' : 'search');
             setSidebarCollapsed(false);
@@ -1247,7 +1269,6 @@ export default function App() {
           onToggleSavedRoute={handleToggleSavedRoute}
           onShareRoute={handleShareRoute}
           onRetryRoute={routing.retryRoute}
-          onNotifyError={(msg) => addToast('error', msg)}
           isDark={isDark}
         />
       );
@@ -1260,6 +1281,7 @@ export default function App() {
             signedIn: Boolean(community.user),
             displayName: community.user?.displayName ?? null,
             syncing: community.syncingLibrary,
+            error: community.accountError,
             fallbackUrl: community.authFallbackUrl,
             onSignIn: () => void community.signIn(),
             onSignOut: () => void community.signOut(),
@@ -1319,7 +1341,7 @@ export default function App() {
     !hasOpenPanel &&
     !userLocation &&
     !locationPromptDismissed &&
-    (permissionState === 'prompt' || permissionState === 'denied');
+    (permissionState === 'prompt' || permissionState === 'denied' || Boolean(gpsError));
   const roundedSpeedKmh = Math.round(activeLiveFix?.speedKmh ?? 0);
 
   const mapFallbackNode = (
@@ -1504,7 +1526,6 @@ export default function App() {
                   setHistory([]);
                   addToast('info', 'Đã xóa toàn bộ lịch sử tìm kiếm.');
                 }}
-                onError={(msg) => addToast('error', msg)}
                 isDark={isDark}
               />
             )}
@@ -1570,7 +1591,6 @@ export default function App() {
               setHistory([]);
               addToast('info', 'Đã xóa toàn bộ lịch sử tìm kiếm.');
             }}
-            onError={(msg) => addToast('error', msg)}
             isDark={isDark}
             compact
           />
@@ -1623,6 +1643,7 @@ export default function App() {
       {showLocationPrompt && (
         <LocationPermissionPrompt
           permissionState={permissionState}
+          error={gpsError}
           loading={locatingGps}
           onRequestLocation={handleLocateMe}
           onDismiss={() => setLocationPromptDismissed(true)}
@@ -1632,7 +1653,12 @@ export default function App() {
 
       {isNavigating && (
         <LiveNavigationHud
-          notice={toasts.at(-1)?.message}
+          steps={activeRoute?.steps ?? []}
+          stops={routing.corridorPois}
+          searchingStops={routing.loadingCorridorPois}
+          onAddStop={handleAddCorridorStop}
+          onClearStops={routing.clearCorridor}
+          notice={(nav.navigationMode === 'gps' ? liveTrackingError : null) ?? toasts.at(-1)?.message ?? routing.corridorError ?? undefined}
           currentStep={nav.currentNavStep}
           nextStep={nav.nextNavStep}
           progress={nav.navProgress}
@@ -1643,7 +1669,7 @@ export default function App() {
           simSpeedMultiplier={nav.simSpeedMultiplier}
           layerSwitcher={layerSwitcherNode}
           onOpenReport={() => handleOpenReportModal()}
-          onQuickCorridorSearch={(cat) => void routing.searchCorridor(cat)}
+          onQuickCorridorSearch={(cat) => void routing.searchCorridor(cat, nav.navProgress)}
           onToggleVoice={handleToggleVoice}
           onRecenter={handleRecenter}
           onCycleSimSpeed={nav.cycleSimSpeed}
@@ -1710,8 +1736,6 @@ export default function App() {
         isDark={isDark}
       />
 
-      {/* Keep activeRoute reference clean when needed */}
-      {activeRoute === null && null}
     </main>
   );
 }

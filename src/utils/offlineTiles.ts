@@ -56,49 +56,16 @@ export function collectCorridorTiles(
   return tiles;
 }
 
-export async function downloadCorridorTiles(
-  coords: [number, number][],
-  onProgress?: (done: number, total: number) => void,
-  signal?: AbortSignal,
-): Promise<number> {
+// Count tiles from normal map viewing only. Public OSM tiles must not be prefetched.
+export async function countCachedCorridorTiles(coords: [number, number][]): Promise<number> {
   if (typeof caches === 'undefined') return 0;
-  const tiles = collectCorridorTiles(coords, [11, 12, 13, 14], 120);
-  if (tiles.length === 0) return 0;
-
-  const cache = await caches.open(TILE_CACHE_NAME);
-  let saved = 0;
-  for (let i = 0; i < tiles.length; i++) {
-    if (signal?.aborted) break;
-    const tile = tiles[i];
-    try {
-      const existing = await cache.match(tile.url);
-      if (existing) {
-        saved++;
-      } else {
-        const res = await fetch(tile.url, { mode: 'cors', signal });
-        if (res.ok) {
-          await cache.put(tile.url, res.clone());
-          saved++;
-        }
-        // Polite 70ms spacing between uncached tile downloads
-        await new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, 70);
-          signal?.addEventListener(
-            'abort',
-            () => {
-              clearTimeout(t);
-              resolve();
-            },
-            { once: true },
-          );
-        });
-      }
-    } catch {
-      // Skip individual tile errors silently
-    }
-    onProgress?.(i + 1, tiles.length);
+  try {
+    const cache = await caches.open(TILE_CACHE_NAME);
+    const urls = new Set((await cache.keys()).map(request => request.url));
+    return collectCorridorTiles(coords).filter(tile => urls.has(tile.url)).length;
+  } catch {
+    return 0;
   }
-  return saved;
 }
 
 export async function getOfflineTileCacheCount(): Promise<number> {

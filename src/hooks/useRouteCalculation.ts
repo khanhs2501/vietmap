@@ -3,13 +3,13 @@ import type {
   CorridorPoi,
   CorridorPoiCategory,
   LatLng,
+  NavigationProgress,
   OfflineRoutePack,
   Place,
   RouteOption,
   RouteStep,
   RouteTollBooth,
   SpeedSign,
-  ToastType,
   TravelMode,
   VehicleTollGroup,
   Waypoint,
@@ -23,7 +23,7 @@ import {
   listOfflineRoutePacks,
   saveOfflineRoutePack,
 } from '../utils/offlineStore';
-import { downloadCorridorTiles } from '../utils/offlineTiles';
+import { countCachedCorridorTiles } from '../utils/offlineTiles';
 import { buildUrlQuery } from '../utils/urlSync';
 import { useLocalStorage } from './useLocalStorage';
 
@@ -33,9 +33,9 @@ interface UseRouteCalculationParams {
   resolvedWaypoints: Array<Waypoint & { place: Place }>;
   travelMode: TravelMode;
   avoidHighways: boolean;
+  avoidTolls: boolean;
   onFitBounds: (bounds: [[number, number], [number, number]]) => void;
   onSetMobileSnap: (snap: 'peek' | 'half' | 'full') => void;
-  addToast: (type: ToastType, message: string) => void;
 }
 
 export function useRouteCalculation({
@@ -44,9 +44,9 @@ export function useRouteCalculation({
   resolvedWaypoints,
   travelMode,
   avoidHighways,
+  avoidTolls,
   onFitBounds,
   onSetMobileSnap,
-  addToast,
 }: UseRouteCalculationParams) {
   const [routes, setRoutes] = useState<RouteOption[]>([]);
   const [selectedRouteIndex, setSelectedRouteIndex] = useState(0);
@@ -68,14 +68,15 @@ export function useRouteCalculation({
 
   const [offlineRoutePacks, setOfflineRoutePacks] = useState<OfflineRoutePack[]>([]);
   const [downloadingOffline, setDownloadingOffline] = useState(false);
-  const [offlineProgress, setOfflineProgress] = useState<{ done: number; total: number } | null>(
-    null,
-  );
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [fallbackPack, setFallbackPack] = useState<OfflineRoutePack | null>(null);
+  const [corridorError, setCorridorError] = useState<string | null>(null);
   const offlineAbortRef = useRef<AbortController | null>(null);
 
   const rerouteLegOffsetRef = useRef<number>(0);
 
-  const activeRoute = routes[selectedRouteIndex] ?? null;
+  const activeRoute = resolvedWaypoints.length >= 2 ? routes[selectedRouteIndex] ?? null : null;
+  const offlinePack = fallbackPack && activeRoute === fallbackPack.route ? fallbackPack : null;
 
   const currentRouteQuery = useMemo(() => {
     if (resolvedWaypoints.length < 2) return '';
@@ -83,6 +84,7 @@ export function useRouteCalculation({
       directions: {
         mode: travelMode,
         avoidHighways: travelMode === 'driving' && avoidHighways ? true : undefined,
+        avoidTolls: travelMode === 'driving' && avoidTolls ? true : undefined,
         waypoints: resolvedWaypoints.map((w) => ({
           lat: w.place.lat,
           lng: w.place.lng,
@@ -90,7 +92,7 @@ export function useRouteCalculation({
         })),
       },
     });
-  }, [resolvedWaypoints, travelMode, avoidHighways]);
+  }, [resolvedWaypoints, travelMode, avoidHighways, avoidTolls]);
 
   const refreshOfflinePacks = useCallback(async () => {
     const items = await listOfflineRoutePacks();
@@ -113,10 +115,11 @@ export function useRouteCalculation({
       .join(';');
     const hwKey = travelMode === 'driving' && avoidHighways ? 'nohw' : 'hw';
     return `${travelMode}|${hwKey}|${coords}|${routeRetryToken}`;
-  }, [navigationMode, sidebarView, resolvedWaypoints, travelMode, avoidHighways, routeRetryToken]);
+  }, [navigationMode, sidebarView, resolvedWaypoints, travelMode, avoidHighways, avoidTolls, routeRetryToken]);
 
   useEffect(() => {
     if (navigationMode !== 'off') return;
+    setFallbackPack(null);
     if (!routeSignature) {
       setRoutes([]);
       setSelectedRouteIndex(0);
@@ -143,47 +146,39 @@ export function useRouteCalculation({
       lng: w.place.lng,
     }));
 
-    calculateRoutes(points, travelMode, controller.signal, {
-      avoidHighways: travelMode === 'driving' && avoidHighways,
-      refresh,
-    })
-      .then((calculated) => {
-        if (controller.signal.aborted) return;
-        rerouteLegOffsetRef.current = 0;
-        setRoutes(calculated);
-        setSelectedRouteIndex(0);
-        setLoadingRoute(false);
-        onSetMobileSnap('half');
-        if (calculated[0]) {
-          onFitBounds(calculated[0].bounds);
+    const load = async () => {
+      const { signal } = controller;
+      let calculated: RouteOption[];
+      try {
+        if (!navigator.onLine) throw new Error('offline');
+        calculated = await calculateRoutes(points, travelMode, signal, {
+          avoidHighways: travelMode === 'driving' && avoidHighways,
+          avoidTolls: travelMode === 'driving' && avoidTolls,
+          refresh,
+        });
+      } catch (err) {
+        if (signal.aborted) return;
+        const saved = await getOfflineRoutePack(currentRouteQuery);
+        if (signal.aborted) return;
+        if (!saved) {
+          setLoadingRoute(false);
+          setRouteError(!navigator.onLine
+            ? 'Chưa lưu tuyến này. Hãy mở tuyến ngoại tuyến đã lưu hoặc kết nối mạng và thử lại.'
+            : err instanceof RoutingError ? err.message : 'Chưa thể tìm đường. Vui lòng thử lại.');
+          return;
         }
-      })
-      .catch(async (err: unknown) => {
-        if (controller.signal.aborted) return;
-        // Transparent offline fallback if user previously downloaded this exact route
-        if (currentRouteQuery) {
-          const offlinePack = await getOfflineRoutePack(currentRouteQuery);
-          if (!controller.signal.aborted && offlinePack) {
-            rerouteLegOffsetRef.current = 0;
-            setRoutes([offlinePack.route]);
-            setRouteTolls(offlinePack.tolls);
-            setSelectedRouteIndex(0);
-            setLoadingRoute(false);
-            setRouteError(null);
-            onSetMobileSnap('half');
-            onFitBounds(offlinePack.route.bounds);
-            addToast('info', 'Đang dùng tuyến offline đã lưu trên máy.');
-            return;
-          }
-        }
-        setRoutes([]);
-        setLoadingRoute(false);
-        const message =
-          err instanceof RoutingError
-            ? err.message
-            : 'Không thể tính toán lộ trình. Vui lòng thử lại.';
-        setRouteError(message);
-      });
+        setFallbackPack(saved);
+        calculated = [saved.route];
+      }
+      if (signal.aborted) return;
+      rerouteLegOffsetRef.current = 0;
+      setRoutes(calculated);
+      setSelectedRouteIndex(0);
+      setLoadingRoute(false);
+      onSetMobileSnap('half');
+      if (calculated[0]) onFitBounds(calculated[0].bounds);
+    };
+    void load();
 
     return () => controller.abort();
   }, [
@@ -192,10 +187,10 @@ export function useRouteCalculation({
     resolvedWaypoints,
     travelMode,
     avoidHighways,
+    avoidTolls,
     currentRouteQuery,
     onFitBounds,
     onSetMobileSnap,
-    addToast,
   ]);
 
   // Expressway toll booth analysis (seed immediately, then enrich with Overpass OSM toll booths)
@@ -204,9 +199,14 @@ export function useRouteCalculation({
       setRouteTolls([]);
       return;
     }
+    if (offlinePack && (offlinePack.vehicleTollGroup ?? 1) === vehicleTollGroup) {
+      setRouteTolls(offlinePack.tolls);
+      return;
+    }
     const controller = new AbortController();
     setRouteTolls(analyzeRouteTolls(activeRoute, [], vehicleTollGroup));
 
+    if (!navigator.onLine) return;
     fetchRouteTolls(activeRoute, controller.signal, vehicleTollGroup)
       .then((merged) => {
         if (!controller.signal.aborted) {
@@ -218,12 +218,15 @@ export function useRouteCalculation({
       });
 
     return () => controller.abort();
-  }, [travelMode, activeRoute, vehicleTollGroup]);
+  }, [travelMode, activeRoute, vehicleTollGroup, offlinePack]);
 
   const searchCorridor = useCallback(
-    async (categoryId: CorridorPoiCategory | null) => {
+    async (categoryId: CorridorPoiCategory | null, progress?: NavigationProgress | null) => {
       corridorAbortRef.current?.abort();
-      if (!categoryId || !activeRoute) {
+      setCorridorError(null);
+      setCorridorPois([]);
+      if (!categoryId || !activeRoute || !navigator.onLine) {
+        if (categoryId && !navigator.onLine) setCorridorError('Cần mạng để tìm điểm dừng dọc tuyến.');
         setCorridorCategory(null);
         setCorridorPois([]);
         setLoadingCorridorPois(false);
@@ -234,15 +237,23 @@ export function useRouteCalculation({
       setCorridorCategory(categoryId);
       setLoadingCorridorPois(true);
       try {
-        const items = await searchPlacesAlongRoute(categoryId, activeRoute, controller.signal);
+        const ahead: RouteOption = progress ? {
+          ...activeRoute,
+          coordinates: [
+            [progress.snappedPoint.lat, progress.snappedPoint.lng],
+            ...activeRoute.coordinates.slice(progress.nearestCoordIndex + 1),
+          ],
+          distance: progress.remainingDistance,
+        } : activeRoute;
+        const items = await searchPlacesAlongRoute(categoryId, ahead, controller.signal);
         if (controller.signal.aborted) return;
         setCorridorPois(items);
         if (items.length === 0) {
-          addToast('info', 'Chưa tìm thấy điểm phù hợp nằm sát tuyến đường này.');
+          setCorridorError('Chưa tìm thấy điểm phù hợp dọc tuyến này.');
         }
       } catch {
         if (!controller.signal.aborted) {
-          addToast('warning', 'Không thể tìm điểm dừng dọc tuyến lúc này.');
+          setCorridorError('Chưa thể tìm điểm dừng. Hãy kiểm tra kết nối mạng.');
         }
       } finally {
         if (corridorAbortRef.current === controller) {
@@ -251,19 +262,32 @@ export function useRouteCalculation({
         }
       }
     },
-    [activeRoute, addToast],
+    [activeRoute],
   );
 
   const clearCorridor = useCallback(() => {
     corridorAbortRef.current?.abort();
+    setCorridorError(null);
     setCorridorCategory(null);
     setCorridorPois([]);
     setLoadingCorridorPois(false);
   }, []);
 
+  useEffect(() => {
+    clearCorridor();
+    setSaveError(null);
+    return () => {
+      corridorAbortRef.current?.abort();
+      offlineAbortRef.current?.abort();
+    };
+  }, [activeRoute, clearCorridor]);
+
   const isCurrentRouteOffline = useMemo(
-    () => Boolean(currentRouteQuery && offlineRoutePacks.some((p) => p.query === currentRouteQuery)),
-    [currentRouteQuery, offlineRoutePacks],
+    () => Boolean(activeRoute && offlineRoutePacks.some(pack =>
+      pack.query === currentRouteQuery && pack.route.id === activeRoute.id &&
+      pack.route.summary === activeRoute.summary && pack.route.distance === activeRoute.distance,
+    )),
+    [currentRouteQuery, activeRoute, offlineRoutePacks],
   );
 
   const downloadCurrentRouteOffline = useCallback(
@@ -273,15 +297,11 @@ export function useRouteCalculation({
       const controller = new AbortController();
       offlineAbortRef.current = controller;
       setDownloadingOffline(true);
-      setOfflineProgress({ done: 0, total: 1 });
+      setSaveError(null);
 
       const label = `${resolvedWaypoints[0].place.name} → ${resolvedWaypoints[resolvedWaypoints.length - 1].place.name}`;
       try {
-        const tileCount = await downloadCorridorTiles(
-          activeRoute.coordinates,
-          (done, total) => setOfflineProgress({ done, total }),
-          controller.signal,
-        );
+        const tileCount = await countCachedCorridorTiles(activeRoute.coordinates);
         if (controller.signal.aborted) return;
         await saveOfflineRoutePack({
           query: currentRouteQuery,
@@ -289,25 +309,22 @@ export function useRouteCalculation({
           savedAt: Date.now(),
           mode: travelMode,
           avoidHighways: travelMode === 'driving' && avoidHighways,
+          avoidTolls: travelMode === 'driving' && avoidTolls,
           route: activeRoute,
+          vehicleTollGroup,
           tolls: routeTolls,
           signs: signs.slice(0, 120),
           tileCount,
         });
         await refreshOfflinePacks();
-        addToast(
-          'success',
-          `Đã lưu tuyến offline (${tileCount} ô bản đồ sẵn sàng khi mất sóng).`,
-        );
       } catch {
         if (!controller.signal.aborted) {
-          addToast('warning', 'Chưa thể lưu gói offline trên trình duyệt này.');
+          setSaveError('Không lưu được tuyến. Kiểm tra dung lượng và quyền lưu dữ liệu của trình duyệt.');
         }
       } finally {
         if (offlineAbortRef.current === controller) {
           offlineAbortRef.current = null;
           setDownloadingOffline(false);
-          setOfflineProgress(null);
         }
       }
     },
@@ -317,9 +334,10 @@ export function useRouteCalculation({
       resolvedWaypoints,
       travelMode,
       avoidHighways,
+      avoidTolls,
       routeTolls,
+      vehicleTollGroup,
       refreshOfflinePacks,
-      addToast,
     ],
   );
 
@@ -359,7 +377,9 @@ export function useRouteCalculation({
     offlineRoutePacks,
     isCurrentRouteOffline,
     downloadingOffline,
-    offlineProgress,
+    offlinePack,
+    saveError,
+    corridorError,
     downloadCurrentRouteOffline,
     removeOfflinePack,
     refreshOfflinePacks,

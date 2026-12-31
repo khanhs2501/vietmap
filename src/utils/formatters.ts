@@ -69,8 +69,12 @@ export function computeBearing(from: LatLng, to: LatLng): number {
 }
 
 export function parseCoordinateInput(input: string): LatLng | null {
-  const trimmed = input.trim();
-  const match = trimmed.match(/^(-?\d{1,2}(?:\.\d+)?)\s*[,;\s]\s*(-?\d{1,3}(?:\.\d+)?)$/);
+  // Decimal commas need a distinct separator between latitude and longitude.
+  const trimmed = input.trim().replace(/−/g, '-').replace(
+    /^([+-]?\d{1,2}),(\d+)(?:\s*;\s*|\s+)([+-]?\d{1,3}),(\d+)$/,
+    '$1.$2 $3.$4',
+  );
+  const match = trimmed.match(/^([+-]?\d{1,2}(?:\.\d+)?)\s*[,;\s]\s*([+-]?\d{1,3}(?:\.\d+)?)$/);
   if (!match) return null;
   const lat = Number(match[1]);
   const lng = Number(match[2]);

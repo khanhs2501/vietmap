@@ -41,6 +41,7 @@ interface CloudAccountProps {
   signedIn: boolean;
   displayName: string | null;
   syncing: boolean;
+  error?: string | null;
   fallbackUrl?: string | null;
   onSignIn: () => void;
   onSignOut: () => void;
@@ -168,7 +169,7 @@ function TravelDataTab({
         <div className="flex items-center justify-between gap-2">
           <h3 className="font-bold flex items-center gap-1.5">
             <HardDrive size={15} className="text-emerald-600" />
-            Bản đồ offline ({offlinePacks.length} tuyến)
+            Tuyến ngoại tuyến ({offlinePacks.length})
           </h3>
           {(offlinePacks.length > 0 || tileCount > 0) && (
             <button
@@ -176,12 +177,13 @@ function TravelDataTab({
               onClick={() => void handleClearOffline()}
               className="text-xs font-semibold text-rose-600 dark:text-rose-300 cursor-pointer"
             >
-              Xóa cache
+              Xóa dữ liệu offline
             </button>
           )}
         </div>
         <p className="text-xs opacity-75 mt-1">
-          Đã lưu {tileCount} ô bản đồ dọc tuyến trong bộ nhớ trình duyệt để xem lại khi mất sóng.
+          Mở lại chỉ dẫn trong mục Lộ trình. Nền bản đồ chỉ có ở vùng còn trong bộ nhớ đệm
+          ({tileCount} ô). Cần mạng để tìm tuyến mới.
         </p>
       </div>
 
@@ -274,6 +276,7 @@ export default function SavedPlacesPanel({
   const [tab, setTab] = useState<'favorites' | 'history' | 'routes' | 'data'>('favorites');
   const list = tab === 'favorites' ? favorites : history;
   const offlineSet = new Set(travelData.offlinePacks.map((p) => p.query));
+  const routeQueries = [...new Set([...offlineSet, ...savedRoutes])];
 
   const tabs: Array<{ id: typeof tab; label: string; icon: typeof Star }> = [
     { id: 'favorites', label: 'Địa điểm', icon: Star },
@@ -312,6 +315,7 @@ export default function SavedPlacesPanel({
             isDark ? 'border-slate-700/80 bg-slate-800/60' : 'border-slate-200 bg-slate-50'
           }`}
         >
+          {cloudAccount.error && <p role="alert" className="mb-2 text-rose-600 dark:text-rose-300">{cloudAccount.error}</p>}
           {cloudAccount.signedIn ? (
             <div className="flex items-center justify-between gap-2">
               <div className="min-w-0 flex items-center gap-2">
@@ -326,6 +330,7 @@ export default function SavedPlacesPanel({
               <div className="flex items-center gap-1 shrink-0">
                 <button
                   type="button"
+                  disabled={cloudAccount.syncing}
                   onClick={cloudAccount.onSyncNow}
                   className="px-2 py-1 rounded-lg bg-blue-600/15 text-blue-600 dark:text-blue-300 font-semibold cursor-pointer"
                 >
@@ -410,15 +415,15 @@ export default function SavedPlacesPanel({
           <TravelDataTab {...travelData} />
         ) : tab === 'routes' ? (
           <div className="px-4">
-            {savedRoutes.length === 0 && (
+            {routeQueries.length === 0 && (
               <p className="py-8 text-sm text-center">
                 Nhấn “Lưu tuyến” khi xem chỉ đường để mở lại tại đây.
               </p>
             )}
-            {savedRoutes.map((routeQuery) => {
+            {routeQueries.map((routeQuery) => {
               const directions = parseUrlState(routeQuery).directions;
               if (!directions) return null;
-              const { waypoints, mode, avoidHighways } = directions;
+              const { waypoints, mode, avoidHighways, avoidTolls } = directions;
               const label = `${waypoints[0].name} → ${waypoints[waypoints.length - 1].name}`;
               const isOffline = offlineSet.has(routeQuery);
               return (
@@ -441,6 +446,7 @@ export default function SavedPlacesPanel({
                     <p className="mt-1 text-xs font-normal opacity-75">
                       {MODE_LABELS[mode] ?? mode} · {waypoints.length} điểm
                       {avoidHighways ? ' · Tránh cao tốc' : ''}
+                      {avoidTolls ? ' · Tránh phí' : ''}
                     </p>
                   </a>
                   <button

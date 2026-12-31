@@ -1,4 +1,12 @@
-import type { Waypoint } from '../types/map';
+import type { Place, Waypoint } from '../types/map';
+
+// Never silently skip an unfinished stop or promote a stop to destination.
+export function resolveWaypoints(waypoints: Waypoint[]) {
+  return waypoints.length >= 2 &&
+    waypoints.every((w): w is Waypoint & { place: Place } => w.place !== null)
+    ? waypoints
+    : [];
+}
 
 /**
  * Reorder waypoints immutably so any waypoint (origin A, intermediate stop,

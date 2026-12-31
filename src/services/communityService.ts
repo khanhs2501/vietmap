@@ -30,13 +30,7 @@ const REPORT_TTL_MS: Record<CommunityReportKind, number> = {
   camera: 30 * 24 * 60 * 60 * 1000, // 30d
 };
 
-export const COMMUNITY_REPORT_LABELS: Record<CommunityReportKind, string> = {
-  camera: 'Camera phạt nguội',
-  traffic_jam: 'Kẹt xe',
-  flood: 'Ngập nước',
-  roadwork: 'Công trình',
-  accident: 'Tai nạn',
-};
+export { auth, signInWithGoogle, signOutGoogle } from './firebase';
 
 function toMillis(val: unknown): number {
   if (val && typeof val === 'object' && 'toMillis' in val && typeof (val as Timestamp).toMillis === 'function') {

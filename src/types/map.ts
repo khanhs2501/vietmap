@@ -250,10 +250,12 @@ export interface OfflineRoutePack {
   savedAt: number;
   mode: TravelMode;
   avoidHighways: boolean;
+  avoidTolls?: boolean;
   route: RouteOption;
   tolls: RouteTollBooth[];
   signs: SpeedSign[];
   tileCount: number;
+  vehicleTollGroup?: VehicleTollGroup;
 }
 
 

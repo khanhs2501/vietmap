@@ -57,7 +57,7 @@ import {
   formatDuration,
   getWaypointLabel,
 } from '../utils/formatters';
-import { COMMUNITY_REPORT_LABELS } from '../services/communityService';
+import { COMMUNITY_REPORT_LABELS } from '../data/reportLabels';
 import { formatVnd } from '../services/tollService';
 import { ManeuverGlyph } from './ManeuverGlyph';
 

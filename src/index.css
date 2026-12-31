@@ -572,7 +572,7 @@ main[data-navigating='true'] .map-availability {
   }
 }
 
-@media (height <= 580px) {
+@media (height <= 580px) and (orientation: landscape) {
   .map-controls {
     flex-direction: row;
     bottom: 36px;
@@ -641,5 +641,58 @@ main[data-navigating='true'] .map-availability {
 @media (width <= 450px) {
   main:has([aria-label='Vị trí đã ghim']) .map-controls {
     bottom: 174px;
+  }
+}
+
+/* Reserve room for the trip controls, including wrapped times on narrow phones. */
+.nav-banner {
+  top: max(12px, env(safe-area-inset-top));
+}
+.nav-trip {
+  bottom: max(12px, env(safe-area-inset-bottom));
+}
+main[data-navigating='true'] .offline-status {
+  top: max(164px, 28dvh);
+  bottom: auto;
+}
+main[data-navigating='true'] .map-controls,
+main[data-navigating='true'] .nav-speed {
+  bottom: calc(var(--trip-height, 80px) + max(12px, env(safe-area-inset-bottom)) + 12px);
+}
+@media (width <= 379px) {
+  .nav-trip #exit-navigation-btn span {
+    display: none;
+  }
+  .nav-trip > div:first-child span:first-child {
+    font-size: 1rem;
+  }
+  .nav-trip > div:first-child span {
+    white-space: normal;
+  }
+  .nav-trip > div:first-child p {
+    font-size: 10px;
+  }
+}
+@media (height <= 580px) and (orientation: landscape) {
+  .nav-trip {
+    width: min(47vw, 370px);
+  }
+  .nav-banner {
+    width: min(48vw, 420px);
+  }
+  .nav-speed {
+    bottom: 12px !important;
+    left: 12px;
+  }
+  .nav-steps {
+    max-height: 32dvh;
+  }
+  .nav-banner:has(.nav-steps) ~ .nav-speed {
+    display: none;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .directions-panel [aria-label='So sánh các tuyến'] {
+    scroll-behavior: smooth;
   }
 }

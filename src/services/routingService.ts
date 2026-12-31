@@ -184,7 +184,7 @@ function buildValhallaSummary(trip: ValhallaTripRaw, fallbackIndex: number): str
     .slice(0, 2)
     .map(([name]) => name);
   if (top.length > 0) return top.join(', ');
-  return fallbackIndex === 0 ? 'Tuyến đường xe máy' : `Tuyến thay thế ${fallbackIndex}`;
+  return fallbackIndex === 0 ? '' : `Tuyến thay thế ${fallbackIndex}`;
 }
 
 function mapValhallaManeuverType(type: number, exitCount?: number): ManeuverIconType {
@@ -261,7 +261,7 @@ function mapValhallaManeuverType(type: number, exitCount?: number): ManeuverIcon
 
 function linkTimeout(timeoutMs: number, externalSignal?: AbortSignal) {
   const controller = new AbortController();
-  const timer = window.setTimeout(() => {
+  const timer = setTimeout(() => {
     controller.abort(new DOMException('Timeout', 'TimeoutError'));
   }, timeoutMs);
   const onAbort = () => controller.abort(externalSignal?.reason);
@@ -272,7 +272,7 @@ function linkTimeout(timeoutMs: number, externalSignal?: AbortSignal) {
   return {
     signal: controller.signal,
     cleanup: () => {
-      window.clearTimeout(timer);
+      clearTimeout(timer);
       if (externalSignal) externalSignal.removeEventListener('abort', onAbort);
     },
   };
@@ -411,12 +411,13 @@ function parseValhallaTrip(trip: ValhallaTripRaw, routeIdx: number): RouteOption
     avoidsHighway:
       typeof trip.summary.has_highway === 'boolean' ? !trip.summary.has_highway : undefined,
     hasFerry: Boolean(trip.summary.has_ferry),
-    hasToll: Boolean(trip.summary.has_toll),
+    hasToll: trip.summary.has_toll,
   };
 }
 
 export interface RouteCalculationOptions {
   avoidHighways?: boolean;
+  avoidTolls?: boolean;
   refresh?: boolean;
 }
 
@@ -425,6 +426,7 @@ async function calculateValhallaRoutes(
   costing: 'motorcycle' | 'auto',
   externalSignal?: AbortSignal,
   avoidHighways = false,
+  avoidTolls = false,
 ): Promise<RouteOption[]> {
   const { signal, cleanup } = linkTimeout(11000, externalSignal);
   try {
@@ -454,6 +456,7 @@ async function calculateValhallaRoutes(
             }
           : {
               auto: {
+                ...(avoidTolls ? { use_tolls: 0 } : {}),
                 use_highways: avoidHighways ? 0.0 : 0.6,
                 use_tracks: 0.0,
                 use_living_streets: 0.0,
@@ -677,9 +680,14 @@ async function fetchRoutesUncached(
             isMoto ? 'motorcycle' : 'auto',
             externalSignal,
             Boolean(options?.avoidHighways),
+            !isMoto && Boolean(options?.avoidTolls),
           ),
         externalSignal,
       );
+      // Valhalla's use_tolls is a preference, never a guarantee.
+      if (!isMoto && options?.avoidTolls) {
+        routes.sort((a, b) => Number(b.hasToll === false) - Number(a.hasToll === false));
+      }
       if (!isMoto && !options?.avoidHighways) return routes;
       const verifiedNoHighway = routes.filter((r) => r.avoidsHighway === true);
       if (verifiedNoHighway.length > 0) return verifiedNoHighway;
@@ -724,6 +732,7 @@ export async function calculateRoutes(
   const cacheKey = JSON.stringify([
     mode,
     Boolean(options?.avoidHighways),
+    Boolean(options?.avoidTolls),
     points.map((p) => [p.lat, p.lng]),
   ]);
   const cached = routeCache.get(cacheKey);

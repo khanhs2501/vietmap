@@ -12,10 +12,8 @@ import {
   Compass,
 } from 'lucide-react';
 import type { LatLng, MapBounds, Place } from '../types/map';
-import { useDebounce } from '../hooks/useDebounce';
+import { usePlaceSearch } from '../hooks/usePlaceSearch';
 import {
-  GeocodingError,
-  searchPlaces,
   stripVietnameseDiacritics,
 } from '../services/geocodingService';
 import { formatDistance, haversineDistance } from '../utils/formatters';
@@ -34,7 +32,6 @@ interface SearchBarProps {
   onOpenSaved: () => void;
   onRemoveHistory: (id: string) => void;
   onClearHistory: () => void;
-  onError: (message: string) => void;
   isDark?: boolean;
   compact?: boolean;
 }
@@ -104,19 +101,14 @@ export default function SearchBar({
   onOpenSaved,
   onRemoveHistory,
   onClearHistory,
-  onError,
   isDark = false,
   compact = false,
 }: SearchBarProps) {
   const [focused, setFocused] = useState(false);
-  const [results, setResults] = useState<Place[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [hasSearched, setHasSearched] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
-  const debouncedQuery = useDebounce(query, 400);
   const biasPoint = userLocation ?? mapCenter;
 
   useEffect(() => {
@@ -129,39 +121,15 @@ export default function SearchBar({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
+  const { results, loading, hasSearched, error, submit } = usePlaceSearch(
+    focused ? query : '', biasPoint, mapBounds,
+  );
+
   useEffect(() => {
-    const trimmed = debouncedQuery.trim();
-    if (trimmed.length < 2) {
-      setResults([]);
-      setHasSearched(false);
-      setLoading(false);
-      return;
+    if (activeIndex >= 0) {
+      document.getElementById('suggestion-' + activeIndex)?.scrollIntoView({ block: 'nearest' });
     }
-
-    const controller = new AbortController();
-    setLoading(true);
-    setHasSearched(false);
-
-    searchPlaces(trimmed, biasPoint, controller.signal, mapBounds ?? undefined)
-      .then((places) => {
-        if (controller.signal.aborted) return;
-        setResults(places);
-        setHasSearched(true);
-        setActiveIndex(-1);
-        setLoading(false);
-      })
-      .catch((err: unknown) => {
-        if (controller.signal.aborted) return;
-        setResults([]);
-        setHasSearched(true);
-        setLoading(false);
-        if (err instanceof GeocodingError && err.code !== 'ABORTED') {
-          onError(err.message);
-        }
-      });
-
-    return () => controller.abort();
-  }, [debouncedQuery, biasPoint.lat.toFixed(2), biasPoint.lng.toFixed(2), mapBounds, onError]);
+  }, [activeIndex]);
 
   const handleChoosePlace = useCallback(
     (place: Place) => {
@@ -230,7 +198,13 @@ export default function SearchBar({
       inputRef.current?.blur();
       return;
     }
-    if (navItems.length === 0) return;
+    if (navItems.length === 0) {
+      if (e.key === 'Enter' && !isShowingEmptyPanel) {
+        e.preventDefault();
+        submit();
+      }
+      return;
+    }
 
     if (e.key === 'ArrowDown') {
       e.preventDefault();
@@ -304,7 +278,6 @@ export default function SearchBar({
             onFocus={() => setFocused(true)}
             onChange={(e) => {
               setActiveIndex(-1);
-              setHasSearched(false);
               onQueryChange(e.target.value);
               setFocused(true);
             }}
@@ -313,6 +286,7 @@ export default function SearchBar({
             }}
             enterKeyHint="search"
             placeholder={compact ? 'Địa điểm, tọa độ' : 'Tìm địa điểm, địa chỉ hoặc tọa độ'}
+            aria-activedescendant={showDropdown && !isShowingEmptyPanel && activeIndex >= 0 ? 'suggestion-' + activeIndex : undefined}
             aria-controls={showDropdown ? 'map-suggestions' : undefined}
             aria-autocomplete="list"
             aria-expanded={showDropdown}
@@ -329,8 +303,6 @@ export default function SearchBar({
               type="button"
               onClick={() => {
                 onQueryChange('');
-                setResults([]);
-                setHasSearched(false);
                 inputRef.current?.focus();
               }}
               className={`p-1.5 rounded-full transition-colors shrink-0 cursor-pointer ${
@@ -547,6 +519,7 @@ export default function SearchBar({
                               ? 'hover:bg-slate-800/80'
                               : 'hover:bg-slate-50'
                         }`}
+                        id={'suggestion-' + idx}
                         role="option"
                         aria-selected={activeIndex === idx}
                       >
@@ -668,10 +641,12 @@ export default function SearchBar({
               {!loading && hasSearched && mergedResults.length === 0 && (
                 <div className="px-4 py-6 text-center">
                   <p className={`text-sm font-medium ${isDark ? 'text-slate-300' : 'text-slate-600'}`}>
-                    Không tìm thấy địa điểm phù hợp cho &ldquo;{trimmedQuery}&rdquo;
+                    {error ?? <>Không tìm thấy địa điểm phù hợp cho &ldquo;{trimmedQuery}&rdquo;</>}
                   </p>
                   <p className={`text-xs mt-1 ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
-                    Hãy thử từ khóa ngắn hơn, gõ không dấu, hoặc dán tọa độ / link Google Maps.
+                    <button type="button" onClick={submit} className="px-3 py-2 text-blue-600 dark:text-blue-300 font-semibold">
+                      Tìm kiếm
+                    </button>
                   </p>
                 </div>
               )}

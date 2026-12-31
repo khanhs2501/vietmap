@@ -13,7 +13,9 @@ self.addEventListener('install', event => {
     const html = await index.clone().text();
     const assets = Array.from(html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g), match => match[1]);
     if (!assets.some(path => path.endsWith('.js'))) throw new Error('Missing app entry');
-    await cache.addAll([...assets, '/manifest.webmanifest', '/map-192.png', '/map-512.png']);
+    const offlineAssets = html.match(/name="offline-assets" content="([^"]+)"/)?.[1];
+    if (offlineAssets) assets.push(...offlineAssets.split(',').map(file => '/' + file));
+    await cache.addAll([...new Set(assets), '/manifest.webmanifest', '/map-192.png', '/map-512.png']);
     await cache.put('/', index);
   })());
 });
@@ -75,7 +77,7 @@ self.addEventListener('fetch', event => {
       } catch {
         // A saved route's query is parsed by the app from the browser URL.
       }
-      return (await caches.match('/')) || Response.error();
+      return (await (await caches.open(cacheName)).match('/')) || Response.error();
     })());
     return;
   }

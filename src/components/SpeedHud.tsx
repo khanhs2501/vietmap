@@ -48,7 +48,7 @@ function SpeedHud({
   }, [isOverspeed, alertMuted, voiceEnabled, limit]);
 
   const positionClass = isNavigating
-    ? 'fixed bottom-24 left-4 z-[1140]'
+    ? 'nav-speed fixed bottom-24 left-4 z-[1140]'
     : sidebarOffsetDesktop
       ? 'fixed bottom-8 left-4 md:left-[432px] z-[1050]'
       : 'fixed bottom-8 left-4 z-[1050]';

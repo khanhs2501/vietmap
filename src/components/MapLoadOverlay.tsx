@@ -10,6 +10,14 @@ export default function MapLoadOverlay({ state, onUseBasicMap }: MapLoadOverlayP
   const { offline, status, retry } = state;
   if (status === 'ready' && !offline) return null;
 
+  if (offline) {
+    return (
+      <div role="status" className="offline-status absolute left-2 bottom-8 z-[900] inline-flex items-center gap-1.5 rounded-lg bg-slate-900/85 text-white text-xs font-medium px-2.5 py-1.5 pointer-events-none">
+        <WifiOff size={14} /> Ngoại tuyến
+      </div>
+    );
+  }
+
   const isLoadingOnline = status === 'loading' && !offline;
 
   return (
@@ -23,9 +31,7 @@ export default function MapLoadOverlay({ state, onUseBasicMap }: MapLoadOverlayP
         ) : (
           <WifiOff size={16} className="text-amber-600" />
         )}
-        {offline
-          ? 'Mất kết nối mạng'
-          : isLoadingOnline
+        {isLoadingOnline
             ? 'Đang tải bản đồ…'
             : 'Chưa tải được bản đồ nền'}
       </div>

@@ -110,6 +110,7 @@ export default function CommunityReportModal({
       return;
     }
 
+    setLocalError('');
     const ok = await onSubmit({
       kind,
       severity,
@@ -122,6 +123,8 @@ export default function CommunityReportModal({
       setNote('');
       setSpeedLimit('');
       onClose();
+    } else {
+      setLocalError('Chưa gửi được báo cáo. Hãy kiểm tra kết nối và đăng nhập lại.');
     }
   };
 
