@@ -36,7 +36,6 @@ import MeasureCard from './components/MeasureCard';
 import SpeedHud from './components/SpeedHud';
 import LiveNavigationHud from './components/LiveNavigationHud';
 import CommunityReportModal from './components/CommunityReportModal';
-import ToastContainer from './components/ToastContainer';
 import { useLocalStorage } from './hooks/useLocalStorage';
 import { useGeolocation } from './hooks/useGeolocation';
 import { useLiveTracking } from './hooks/useLiveTracking';
@@ -289,7 +288,7 @@ export default function App() {
   const { heading: deviceHeading, requestCompassPermission } = useDeviceHeading(
     navModeMirror === 'gps' || showSpeedHud || (followHeading && userLocation !== null),
   );
-  const { toasts, addToast, removeToast } = useToast();
+  const { toasts, addToast } = useToast();
 
   const sheetDragStartY = useRef<number | null>(null);
   const lastSpeedLookupPosRef = useRef<LatLng | null>(null);
@@ -1711,7 +1710,6 @@ export default function App() {
         isDark={isDark}
       />
 
-      {!isNavigating && <ToastContainer toasts={toasts} onDismiss={removeToast} isDark={isDark} />}
       {/* Keep activeRoute reference clean when needed */}
       {activeRoute === null && null}
     </main>
