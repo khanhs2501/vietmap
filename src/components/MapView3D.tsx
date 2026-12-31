@@ -5,7 +5,6 @@ import {
   Compass,
   Crosshair,
   Gauge,
-  Globe,
   Loader2,
   LocateFixed,
   Minus,
@@ -37,12 +36,16 @@ import {
   buildMapLibreStyle,
   computeRouteLookaheadBearing,
   getCamera3DPreset,
+  mobileSheetPadding,
   resolveNavigationZoom,
   resolveTravelHeading,
   shortestAngleDelta,
   stepSmoothNavCamera,
   type SmoothNavCameraState,
 } from '../utils/camera3d';
+import { attachMapLongPress } from '../utils/mapLongPress';
+import { useMapLoad } from '../hooks/useMapLoad';
+import MapLoadOverlay from './MapLoadOverlay';
 import {
   computePolylineLength,
   formatCoords,
@@ -54,6 +57,7 @@ import { formatVnd } from '../services/tollService';
 import { ManeuverGlyph } from './ManeuverGlyph';
 
 interface MapView3DProps {
+  onUseBasicMap?: () => void;
   perspective: CameraPerspective;
   initialCenter: LatLng;
   initialZoom: number;
@@ -88,7 +92,7 @@ interface MapView3DProps {
   mapPickTarget: MapPickTarget;
   onMapMoveEnd: (center: LatLng, zoom: number, bounds: MapBounds) => void;
   onContextMenu: (menu: ContextMenuState) => void;
-  onMapClick: (latlng: LatLng) => void;
+  onMapClick: (latlng: LatLng, source?: 'click' | 'hold') => void;
   onSelectRoute: (index: number) => void;
   onSelectCategoryPlace: (place: Place) => void;
   onDragWaypoint: (waypointId: string, latlng: LatLng) => void;
@@ -350,6 +354,7 @@ function MapView3D({
   onUserManualPan,
   onRecenter,
   onCancelMapPick,
+  onUseBasicMap,
 }: MapView3DProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
@@ -358,7 +363,6 @@ function MapView3D({
   const [styleLoadedVersion, setStyleLoadedVersion] = useState(0);
   // Only coarse booleans live in React state so 60fps camera/heading updates never trigger re-renders
   const [isGlobeView, setIsGlobeView] = useState(initialZoom <= 5.5);
-  const [isGlobeButtonActive, setIsGlobeButtonActive] = useState(initialZoom <= 3.5);
   const [showHorizonFade, setShowHorizonFade] = useState(
     (perspective === '3d-first' || perspective === '3d-third') && initialZoom > 6,
   );
@@ -387,14 +391,20 @@ function MapView3D({
     ts: 0,
   });
 
-  // Silent 30s navigation zoom hold state (no countdown UI per user preference)
+  // Permanent user navigation zoom state (no auto-reset timer, no countdown UI)
   const userZoomRef = useRef<number | null>(null);
   const zoomHoldUntilRef = useRef<number>(0);
   const isUserZoomingRef = useRef<boolean>(false);
   const zoomReturnTimerRef = useRef<number | null>(null);
   const userZoomSafetyTimerRef = useRef<number | null>(null);
 
+  const styleKey = `${activeLayer}|${showSatelliteLabels}`;
+  const mapLoad = useMapLoad(styleKey);
+  const { ready: mapLoadReady, failed: mapLoadFailed, attempt: mapLoadAttempt } = mapLoad;
+
   const isDark = activeLayer === 'dark';
+  const activeLayerRef = useRef(activeLayer);
+  activeLayerRef.current = activeLayer;
   const isDarkRef = useRef(isDark);
   isDarkRef.current = isDark;
 
@@ -455,7 +465,6 @@ function MapView3D({
   const syncCoarseViewFlags = (zoom: number, pitch: number) => {
     currentZoomRef.current = zoom;
     setIsGlobeView(zoom <= 5.5);
-    setIsGlobeButtonActive(zoom <= 3.5);
     setShowHorizonFade(pitch >= 50 && zoom > 6);
   };
 
@@ -552,6 +561,27 @@ function MapView3D({
       ev !== null &&
       Boolean((ev as { originalEvent?: unknown }).originalEvent);
 
+    map.on('error', (e) => {
+      if (
+        !('sourceId' in e) ||
+        ['openmaptiles', 'esri-imagery', 'esri-dark-base'].includes(String(e.sourceId))
+      ) {
+        mapLoadFailed();
+      }
+    });
+    map.on('sourcedata', (e) => {
+      const baseId =
+        activeLayerRef.current === 'standard'
+          ? 'openmaptiles'
+          : activeLayerRef.current === 'satellite'
+            ? 'esri-imagery'
+            : 'esri-dark-base';
+      if (e.sourceId === baseId && e.tile) {
+        mapLoadReady();
+      }
+    });
+    map.on('webglcontextlost', mapLoadFailed);
+
     map.on('style.load', () => {
       try {
         map.setProjection({ type: 'globe' });
@@ -639,65 +669,23 @@ function MapView3D({
       });
     });
 
-    // Mobile 550ms touch long-press context menu
-    let touchTimer: number | null = null;
-    let touchStartX = 0;
-    let touchStartY = 0;
-
-    const clearTouchTimer = () => {
-      if (touchTimer !== null) {
-        window.clearTimeout(touchTimer);
-        touchTimer = null;
+    const detachLongPress = attachMapLongPress(container, (x, y) => {
+      const lngLat = map.unproject([x, y]);
+      const proj = map.project(lngLat);
+      if (Math.hypot(proj.x - x, proj.y - y) <= 2) {
+        callbacksRef.current.onMapClick({ lat: lngLat.lat, lng: lngLat.wrap().lng }, 'hold');
       }
-    };
-
-    const handleTouchStart = (ev: TouchEvent) => {
-      clearTouchTimer();
-      if (ev.touches.length !== 1) return;
-      const t = ev.touches[0];
-      touchStartX = t.clientX;
-      touchStartY = t.clientY;
-      touchTimer = window.setTimeout(() => {
-        const rect = container.getBoundingClientRect();
-        const lngLat = map.unproject([touchStartX - rect.left, touchStartY - rect.top]);
-        callbacksRef.current.onContextMenu({
-          x: touchStartX,
-          y: touchStartY,
-          latlng: { lat: lngLat.lat, lng: lngLat.lng },
-        });
-        touchTimer = null;
-      }, 550);
-    };
-
-    const handleTouchMove = (ev: TouchEvent) => {
-      if (touchTimer === null || ev.touches.length !== 1) {
-        clearTouchTimer();
-        return;
-      }
-      const t = ev.touches[0];
-      if (Math.hypot(t.clientX - touchStartX, t.clientY - touchStartY) > 10) {
-        clearTouchTimer();
-      }
-    };
-
-    container.addEventListener('touchstart', handleTouchStart, { passive: true });
-    container.addEventListener('touchmove', handleTouchMove, { passive: true });
-    container.addEventListener('touchend', clearTouchTimer, { passive: true });
-    container.addEventListener('touchcancel', clearTouchTimer, { passive: true });
+    });
 
     mapRef.current = map;
 
     return () => {
-      clearTouchTimer();
+      detachLongPress();
       clearZoomHold();
       if (userZoomSafetyTimerRef.current !== null) {
         window.clearTimeout(userZoomSafetyTimerRef.current);
         userZoomSafetyTimerRef.current = null;
       }
-      container.removeEventListener('touchstart', handleTouchStart);
-      container.removeEventListener('touchmove', handleTouchMove);
-      container.removeEventListener('touchend', clearTouchTimer);
-      container.removeEventListener('touchcancel', clearTouchTimer);
       staticMarkersRef.current.forEach((m) => m.remove());
       staticMarkersRef.current = [];
       signMarkersMapRef.current.forEach((m) => m.remove());
@@ -714,15 +702,15 @@ function MapView3D({
     };
   }, []);
 
-  // Update MapLibre style whenever base layer or satellite labels change
-  const lastStyleKeyRef = useRef(`${activeLayer}|${showSatelliteLabels}`);
+  // Update MapLibre style whenever base layer, satellite labels, or retry attempt change
+  const lastStyleKeyRef = useRef(`${styleKey}|${mapLoadAttempt}`);
   useEffect(() => {
     const map = mapRef.current;
-    const key = `${activeLayer}|${showSatelliteLabels}`;
+    const key = `${styleKey}|${mapLoadAttempt}`;
     if (!map || key === lastStyleKeyRef.current) return;
     lastStyleKeyRef.current = key;
-    map.setStyle(buildMapLibreStyle(activeLayer, showSatelliteLabels));
-  }, [activeLayer, showSatelliteLabels]);
+    map.setStyle(buildMapLibreStyle(activeLayer, showSatelliteLabels), { diff: false });
+  }, [activeLayer, showSatelliteLabels, styleKey, mapLoadAttempt]);
 
   // Keep latest navigation camera target in ref (zero map.easeTo inside React effects!)
   useEffect(() => {
@@ -954,6 +942,10 @@ function MapView3D({
     map.flyTo({
       center: [flyTarget.lng, flyTarget.lat],
       zoom: flyTarget.zoom,
+      offset:
+        window.innerWidth < 768 && sidebarOpen && selectedPlace
+          ? [0, (156 - mobileSheetPadding(window.innerHeight)) / 2]
+          : [0, 0],
       duration: 850,
     });
   }, [flyTarget]);
@@ -972,9 +964,9 @@ function MapView3D({
       {
         padding: {
           top: 84,
-          bottom: isDesktop ? 72 : 250,
-          left: isDesktop && sidebarOpen ? 430 : 48,
-          right: 76,
+          bottom: isDesktop ? 72 : mobileSheetPadding(window.innerHeight),
+          left: isDesktop && sidebarOpen ? 430 : 36,
+          right: isDesktop ? 76 : 36,
         },
         maxZoom: 16.5,
         duration: 700,
@@ -1366,22 +1358,6 @@ function MapView3D({
     ? currentNavStep
     : activeRoute?.steps[1] ?? activeRoute?.steps[0] ?? null;
 
-  const handleToggleGlobe = () => {
-    const map = mapRef.current;
-    if (!map) return;
-    if (currentZoomRef.current > 3.2) {
-      map.easeTo({ zoom: 1.5, pitch: 0, bearing: 0, duration: 1100 });
-    } else {
-      map.flyTo({
-        center: [105.854165, 21.028511],
-        zoom: 12,
-        pitch: 0,
-        bearing: 0,
-        duration: 1100,
-      });
-    }
-  };
-
   const controlSurfaceBlur = isNavigating ? '' : 'backdrop-blur-md';
 
   return (
@@ -1391,6 +1367,7 @@ function MapView3D({
       } ${mapPickTarget || measurePoints.length > 0 ? 'cursor-crosshair' : ''}`}
       data-map-theme={isDark ? 'dark' : 'light'}
     >
+      <MapLoadOverlay state={mapLoad} onUseBasicMap={onUseBasicMap} />
       <div ref={containerRef} className="w-full h-full" />
 
       {/* Atmospheric Horizon Sky / Night Fade for 3D tilted street cameras */}
@@ -1445,7 +1422,7 @@ function MapView3D({
       {/* Desktop bottom-left live cursor coordinates readout */}
       {!sidebarOpen && !isNavigating && !showSpeedHud && cursorCoords && (
         <div
-          className={`hidden md:flex fixed bottom-3 left-4 z-[1040] items-center px-2.5 py-1 rounded-lg border text-[11px] font-mono tabular-nums backdrop-blur-md shadow-sm pointer-events-none ${
+          className={`hidden md:flex fixed bottom-9 left-4 z-[1040] items-center px-2.5 py-1 rounded-lg border text-[11px] font-mono tabular-nums backdrop-blur-md shadow-sm pointer-events-none ${
             isDark
               ? 'bg-slate-900/82 border-slate-700/70 text-slate-300'
               : 'bg-white/88 border-slate-200/80 text-slate-600'
@@ -1473,9 +1450,9 @@ function MapView3D({
         </div>
       )}
 
-      {/* Bottom-right floating controls: Compass, Globe, Speedometer, Locate Me, Zoom +/- */}
+      {/* Bottom-right floating controls: Compass, Speedometer, Locate Me, Zoom +/- */}
       <div
-        className={`fixed right-4 z-[1040] flex flex-col gap-2 transition-all ${
+        className={`map-controls fixed right-3 md:right-4 z-[1040] flex flex-col gap-2 transition-all ${
           isNavigating ? 'bottom-24' : 'bottom-16'
         }`}
       >
@@ -1516,29 +1493,6 @@ function MapView3D({
             }`}
           />
         </button>
-
-        {!isNavigating && (
-          <button
-            id="toggle-globe-btn"
-            type="button"
-            onClick={handleToggleGlobe}
-            className={`w-10 h-10 rounded-xl shadow-lg border ${controlSurfaceBlur} flex items-center justify-center transition-colors cursor-pointer ${
-              isGlobeButtonActive
-                ? 'bg-blue-600 border-blue-500 text-white hover:bg-blue-700'
-                : isDark
-                  ? 'bg-slate-900/95 border-slate-700/80 text-slate-200 hover:bg-slate-800'
-                  : 'bg-white/95 border-slate-200/90 text-slate-700 hover:bg-slate-50'
-            }`}
-            title={
-              currentZoomRef.current > 3.2
-                ? 'Xem toàn cảnh Trái Đất hình cầu 3D'
-                : 'Quay về bản đồ Việt Nam'
-            }
-            aria-label="Chuyển đổi góc nhìn quả địa cầu 3D"
-          >
-            <Globe className="w-5 h-5" />
-          </button>
-        )}
 
         {!isNavigating && (
           <button

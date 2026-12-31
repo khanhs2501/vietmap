@@ -23,7 +23,7 @@ const VALID_LAYERS = new Set<TileLayerId>(['standard', 'satellite', 'dark']);
 const VALID_MODES = new Set<TravelMode>(['driving', 'motorcycle', 'cycling', 'walking']);
 
 function parseNum(value: string | null): number | undefined {
-  if (!value) return undefined;
+  if (!value?.trim()) return undefined;
   const n = Number(value);
   return Number.isFinite(n) ? n : undefined;
 }
@@ -50,7 +50,7 @@ export function parseUrlState(search: string): UrlMapState {
     state.lat = lat;
     state.lng = lng;
   }
-  if (zoom !== undefined && zoom >= 2 && zoom <= 20) {
+  if (zoom !== undefined && zoom >= 0.8 && zoom <= 20) {
     state.zoom = zoom;
   }
 
@@ -60,18 +60,24 @@ export function parseUrlState(search: string): UrlMapState {
   }
 
   const rawWaypoints = params.get('wp');
-  if (rawWaypoints) {
+  const wpParts = rawWaypoints ? rawWaypoints.split(';') : [];
+  if (rawWaypoints && wpParts.length <= 8) {
     const modeParam = params.get('mode') as TravelMode | null;
     const mode: TravelMode = modeParam && VALID_MODES.has(modeParam) ? modeParam : 'driving';
     const rawNames = (params.get('wpn') || '').split('|');
     const waypoints: UrlDirectionPoint[] = [];
 
-    rawWaypoints.split(';').forEach((pair, idx) => {
+    wpParts.forEach((pair, idx) => {
       const [latStr, lngStr] = pair.split(',');
       const wpLat = parseNum(latStr ?? null);
       const wpLng = parseNum(lngStr ?? null);
       if (isValidLatLng(wpLat, wpLng) && wpLng !== undefined) {
-        const decodedName = rawNames[idx] ? decodeURIComponent(rawNames[idx]) : '';
+        let decodedName = rawNames[idx] ?? '';
+        try {
+          decodedName = decodeURIComponent(decodedName);
+        } catch {
+          // Keep raw fallback string if malformed percent-encoding.
+        }
         waypoints.push({
           lat: wpLat,
           lng: wpLng,
@@ -80,7 +86,7 @@ export function parseUrlState(search: string): UrlMapState {
       }
     });
 
-    if (waypoints.length >= 2) {
+    if (waypoints.length >= 2 && waypoints.length === wpParts.length) {
       const avoidHighways = mode === 'driving' && params.get('nohw') === '1' ? true : undefined;
       state.directions = {
         mode,
@@ -117,7 +123,8 @@ export function buildUrlQuery(state: UrlMapState): string {
     params.set('lng', state.lng.toFixed(5));
   }
   if (state.zoom !== undefined) {
-    params.set('z', String(Math.round(state.zoom * 2) / 2));
+    const scale = state.zoom < 2 ? 10 : 2;
+    params.set('z', String(Math.round(state.zoom * scale) / scale));
   }
   if (state.layer && state.layer !== 'standard') {
     params.set('layer', state.layer);
@@ -134,7 +141,9 @@ export function buildUrlQuery(state: UrlMapState): string {
     );
     params.set(
       'wpn',
-      state.directions.waypoints.map((w) => encodeURIComponent(w.name.slice(0, 60))).join('|'),
+      state.directions.waypoints
+        .map((w) => encodeURIComponent(Array.from(w.name).slice(0, 60).join('')))
+        .join('|'),
     );
   } else if (state.selectedPlace) {
     params.set('plat', state.selectedPlace.lat.toFixed(6));

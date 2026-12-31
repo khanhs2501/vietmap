@@ -1,3 +1,4 @@
+import { gzipSync } from 'node:zlib';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,6 +11,7 @@ const port = Number(process.env.PORT) || 8080;
 const host = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
 
 const MIME_TYPES = {
+  '.webmanifest': 'application/manifest+json',
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -24,6 +26,8 @@ const MIME_TYPES = {
   '.webp': 'image/webp',
 };
 
+// Cache compressed build artifacts in memory across requests to the same instance.
+const compressed = new Map();
 const server = http.createServer((req, res) => {
   const rawUrl = (req.url || '/').split('?')[0];
   let safePath = path.normalize(rawUrl).replace(/^(\.\.(\/|\\|$))+/, '');
@@ -40,6 +44,11 @@ const server = http.createServer((req, res) => {
 
   fs.stat(filePath, (err, stats) => {
     if (err || !stats.isFile()) {
+      if (path.extname(safePath)) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
       // SPA fallback to index.html for client-side routes
       filePath = path.join(distDir, 'index.html');
     }
@@ -58,10 +67,20 @@ const server = http.createServer((req, res) => {
         'Content-Type': contentType,
         'Permissions-Policy': 'geolocation=(self)',
       };
-      if (ext === '.html') {
+      if (!safePath.startsWith('/assets/') || ext === '.html') {
         headers['Cache-Control'] = 'no-cache, no-store, must-revalidate';
       } else {
         headers['Cache-Control'] = 'public, max-age=31536000, immutable';
+      }
+      if (ext === '.js' || ext === '.css') {
+        headers.Vary = 'Accept-Encoding';
+        if (/(?:^|,)\s*gzip\s*(?:,|$)/i.test(req.headers['accept-encoding'] || '')) {
+          const cached = compressed.get(filePath);
+          const body = cached?.mtime === stats.mtimeMs ? cached.body : gzipSync(data);
+          compressed.set(filePath, { mtime: stats.mtimeMs, body });
+          headers['Content-Encoding'] = 'gzip';
+          data = body;
+        }
       }
       res.writeHead(200, headers);
       res.end(data);

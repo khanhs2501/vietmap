@@ -449,3 +449,197 @@
 .maplibregl-ctrl-attrib {
   display: none !important;
 }
+
+.brand-mark {
+  color: #fff;
+  background: linear-gradient(140deg, #0875e5, #103eb6);
+  border-radius: 11px;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  display: inline-grid;
+}
+
+button:enabled {
+  cursor: pointer;
+}
+
+button:focus-visible,
+a:focus-visible,
+[tabindex]:focus-visible {
+  outline-offset: 2px;
+  outline: 3px solid #3b82f6;
+}
+
+.map-availability {
+  top: 28%;
+}
+
+main[data-navigating='true'] .map-availability {
+  top: 42%;
+}
+
+.map-credits a:hover {
+  text-decoration: underline;
+}
+
+.directions-panel {
+  scroll-padding-bottom: 1rem;
+}
+
+.directions-panel input {
+  scroll-margin-bottom: 10rem;
+}
+
+.search-dock {
+  color: #142642;
+}
+
+[data-theme='dark'] .search-dock {
+  color: #f1f5f9;
+}
+
+@media (width <= 47.999rem) {
+  input[type='text'] {
+    font-size: 16px;
+  }
+  section[aria-label='Bảng thông tin di động'] {
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .map-availability {
+    top: 32%;
+  }
+  main[data-panel='half'] .map-availability {
+    top: 25%;
+  }
+  main[data-panel='full'] .map-availability {
+    top: 1rem;
+  }
+  .directions-panel #add-waypoint-btn {
+    min-height: 40px;
+  }
+  .directions-panel button[title='Chọn trực tiếp trên bản đồ'],
+  .directions-panel button[title='Xóa chữ'] {
+    padding: 6px;
+  }
+  .mobile-sheet {
+    bottom: var(--keyboard-inset, 0px);
+    max-height: calc(var(--visible-height, 100dvh) - 12px);
+  }
+  .mobile-search:focus-within {
+    z-index: 1100;
+  }
+  .mobile-search:focus-within [role='group'] {
+    display: none;
+  }
+  .mobile-search #map-suggestions {
+    max-height: calc(var(--visible-height, 100dvh) - 86px);
+  }
+  .mobile-sheet:focus-within:has(input[type='text']:focus) {
+    height: min(84dvh, calc(var(--visible-height, 100dvh) - 12px));
+  }
+  .mobile-sheet [role='button'][tabindex='0'] {
+    touch-action: none;
+  }
+  .map-credits {
+    font-size: 9px;
+  }
+  .nav-trip {
+    padding: 10px 12px;
+  }
+  .nav-banner > div:first-child > div:first-child {
+    gap: 8px;
+    padding: 10px;
+  }
+  .nav-banner [role='alert'] {
+    line-height: 1.4;
+  }
+  .nav-trip button {
+    min-height: 40px;
+  }
+  .nav-trip span {
+    white-space: nowrap;
+  }
+  .directions-panel input {
+    font-size: 16px;
+  }
+  .directions-panel button[title='Kéo để đổi vị trí điểm này'] {
+    padding-inline: 0;
+  }
+  main[data-panel='half'] .map-controls,
+  main[data-panel='full'] .map-controls {
+    display: none;
+  }
+}
+
+@media (height <= 580px) {
+  .map-controls {
+    flex-direction: row;
+    bottom: 36px;
+    right: 12px;
+  }
+  .nav-banner {
+    width: min(54vw, 420px);
+    left: 12px;
+    transform: translate(0);
+  }
+  .nav-trip {
+    width: 42vw;
+    left: auto;
+    right: 12px;
+    translate: none;
+  }
+  .nav-banner + .nav-trip {
+    bottom: 12px;
+  }
+  main[data-navigating='true'] .map-controls {
+    bottom: 104px;
+  }
+  .map-availability {
+    top: 42%;
+  }
+  .map-controls > :last-child {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}
+
+@media (width <= 47.999rem) {
+  .route-callout-alt {
+    display: none;
+  }
+  .nav-trip button {
+    padding-inline: 10px;
+  }
+  .nav-trip button span {
+    display: none;
+  }
+  .nav-trip #exit-navigation-btn span {
+    display: inline;
+  }
+  .nav-trip > div:first-child > div > div {
+    flex-wrap: wrap;
+    gap: 0 6px;
+  }
+}
+
+.maplibregl-canvas,
+.leaflet-container {
+  -webkit-touch-callout: none;
+}
+
+@media (width <= 450px) {
+  main:has([aria-label='Vị trí đã ghim']) .map-controls {
+    bottom: 174px;
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "Bản Đồ Việt",
+  "short_name": "Bản Đồ Việt",
+  "lang": "vi",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f1f5f9",
+  "theme_color": "#145bd9",
+  "icons": [
+    { "src": "/map-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/map-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}

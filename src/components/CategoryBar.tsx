@@ -45,16 +45,21 @@ export default function CategoryBar({
   isDark = false,
 }: CategoryBarProps) {
   return (
-    <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5 pr-2">
+    <div
+      aria-label="Khám phá quanh đây"
+      role="group"
+      className="flex items-center gap-2 overflow-x-auto no-scrollbar pt-0.5 pb-2 pr-2 max-md:-mr-16"
+    >
       {EXPLORE_CATEGORIES.map((cat) => {
         const Icon = ICONS[cat.id];
         const isActive = activeCategory === cat.id;
         return (
           <button
             key={cat.id}
+            aria-pressed={isActive}
             type="button"
             onClick={() => onSelectCategory(isActive ? null : cat)}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap border shadow-md backdrop-blur-md transition-all shrink-0 cursor-pointer ${
+            className={`inline-flex items-center gap-2 px-3.5 min-h-10 rounded-full text-[13px] font-semibold whitespace-nowrap border shadow-sm backdrop-blur-md transition-all shrink-0 cursor-pointer ${
               isActive
                 ? 'bg-blue-600 text-white border-blue-500'
                 : isDark
@@ -63,9 +68,9 @@ export default function CategoryBar({
             }`}
           >
             {isActive && loading ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              <Loader2 className="w-4 h-4 animate-spin" />
             ) : (
-              <Icon className="w-3.5 h-3.5" style={!isActive ? { color: cat.color } : undefined} />
+              <Icon className="w-4 h-4" style={!isActive ? { color: cat.color } : undefined} />
             )}
             <span>{cat.label}</span>
             {isActive && !loading && <X className="w-3 h-3 ml-0.5 opacity-90" />}

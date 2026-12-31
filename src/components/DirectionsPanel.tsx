@@ -4,6 +4,7 @@ import {
   ArrowUpDown,
   Ban,
   Bike,
+  Bookmark,
   Car,
   ChevronDown,
   ChevronLeft,
@@ -107,6 +108,8 @@ interface DirectionsPanelProps {
   onSelectStep: (step: RouteStep) => void;
   onStartNavigation: () => void;
   onStartSimulation: () => void;
+  routeSaved?: boolean;
+  onToggleSavedRoute?: () => void;
   onShareRoute: () => void;
   onRetryRoute: () => void;
   onNotifyError: (msg: string) => void;
@@ -636,6 +639,8 @@ export default function DirectionsPanel({
   onSelectStep,
   onStartNavigation,
   onStartSimulation,
+  routeSaved = false,
+  onToggleSavedRoute,
   onShareRoute,
   onRetryRoute,
   onNotifyError,
@@ -643,8 +648,18 @@ export default function DirectionsPanel({
 }: DirectionsPanelProps) {
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const resultsRef = useRef<HTMLDivElement>(null);
 
   const activeRoute = routes[selectedRouteIndex] ?? null;
+  const hasResultsOrError = Boolean(activeRoute) || Boolean(routeError);
+
+  useEffect(() => {
+    if (hasResultsOrError && window.matchMedia('(max-width: 47.999rem)').matches) {
+      resultsRef.current?.scrollIntoView({ block: 'start' });
+    }
+  }, [hasResultsOrError]);
+
   const activeStepIdx = activeRoute
     ? activeRoute.steps.findIndex((s) => s.id === activeStepId)
     : -1;
@@ -658,7 +673,10 @@ export default function DirectionsPanel({
   );
 
   return (
-    <div className="flex flex-col h-full min-h-0">
+    <div
+      ref={scrollContainerRef}
+      className="directions-panel min-h-0 overflow-y-auto map-scroll overscroll-contain"
+    >
       {/* Header + 4 travel modes */}
       <div
         className={`px-3 pt-3 pb-3 border-b shrink-0 ${
@@ -694,7 +712,7 @@ export default function DirectionsPanel({
                   role="tab"
                   aria-selected={selected}
                   onClick={() => onChangeMode(id)}
-                  className={`flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1 py-1.5 px-1 rounded-lg text-[10px] sm:text-[11px] font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                  className={`flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1 min-h-10 py-1.5 px-1 rounded-lg text-[11px] sm:text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
                     selected
                       ? isDark
                         ? 'bg-blue-600 text-white shadow-sm'
@@ -866,20 +884,32 @@ export default function DirectionsPanel({
           </button>
         </div>
 
-        {/* Add stop + Share */}
-        <div className="mt-2.5 flex items-center justify-between pl-9">
+        {/* Add stop + Save + Share */}
+        <div className="mt-2 flex items-center justify-between flex-wrap gap-x-1">
           <button
             id="add-waypoint-btn"
             type="button"
             onClick={onAddWaypoint}
             disabled={waypoints.length >= 8}
-            className={`inline-flex items-center gap-1.5 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+            className={`inline-flex items-center gap-1 py-2.5 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
               isDark ? 'text-blue-400 hover:text-blue-300' : 'text-blue-600 hover:text-blue-700'
             }`}
           >
             <Plus className="w-3.5 h-3.5" />
             Thêm điểm dừng
           </button>
+
+          {activeRoute && onToggleSavedRoute && (
+            <button
+              type="button"
+              aria-pressed={routeSaved}
+              onClick={onToggleSavedRoute}
+              className="inline-flex items-center gap-1 py-2.5 text-xs font-semibold text-blue-600 dark:text-blue-300"
+            >
+              <Bookmark size={14} fill={routeSaved ? 'currentColor' : 'none'} />
+              {routeSaved ? 'Đã lưu' : 'Lưu tuyến'}
+            </button>
+          )}
 
           {activeRoute && (
             <button
@@ -901,7 +931,20 @@ export default function DirectionsPanel({
       </div>
 
       {/* Results & Turn-by-turn steps */}
-      <div className="flex-1 overflow-y-auto map-scroll min-h-0">
+      <div ref={resultsRef} className="pb-3 scroll-mt-0" aria-live="polite">
+        {hasResultsOrError && (
+          <button
+            type="button"
+            onClick={() => scrollContainerRef.current?.scrollTo({ top: 0 })}
+            className="md:hidden flex items-center gap-2 w-full px-3.5 min-h-11 text-xs font-semibold text-blue-600 dark:text-blue-300"
+          >
+            <ArrowLeft size={15} />
+            <span className="truncate flex-1 text-left">
+              {waypoints[0]?.label} → {waypoints[waypoints.length - 1]?.label}
+            </span>
+            <span>Sửa</span>
+          </button>
+        )}
         {loadingRoute ? (
           <div className="p-4 space-y-4">
             <div
@@ -980,6 +1023,25 @@ export default function DirectionsPanel({
               <p className={`text-xs mt-0.5 truncate ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
                 Qua {activeRoute.summary}
               </p>
+              <p className="mt-1 text-xs opacity-75">
+                Giờ đến dự kiến chưa tính thời gian kẹt xe.
+              </p>
+
+              {travelMode === 'driving' && activeRoute.provider === 'OSRM' && (
+                <div
+                  role="status"
+                  className="mt-2 rounded-lg bg-amber-100 px-3 py-2 text-xs text-amber-950"
+                >
+                  Đang dùng tuyến dự phòng OSRM.
+                  <button
+                    type="button"
+                    onClick={onRetryRoute}
+                    className="ml-1 underline font-bold"
+                  >
+                    Thử lại Valhalla
+                  </button>
+                </div>
+              )}
 
               {/* Metadata chips */}
               <div className="flex flex-wrap items-center gap-1.5 mt-2">
@@ -995,7 +1057,9 @@ export default function DirectionsPanel({
                 )}
                 {travelMode === 'driving' && avoidHighways && !activeRoute.avoidsHighway && (
                   <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300">
-                    Bắt buộc qua đoạn cao tốc
+                    {activeRoute.avoidsHighway === false
+                      ? 'Tuyến này có đoạn cao tốc'
+                      : 'Tuyến dự phòng · Chưa xác minh việc tránh cao tốc'}
                   </span>
                 )}
                 {activeRoute.hasFerry && (
@@ -1125,24 +1189,24 @@ export default function DirectionsPanel({
                   id="start-navigation-btn"
                   type="button"
                   onClick={onStartNavigation}
-                  className="flex-1 flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm transition-colors cursor-pointer"
+                  className="flex-1 flex items-center justify-center gap-1.5 min-h-11 py-2.5 px-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold shadow-sm transition-colors cursor-pointer"
                 >
                   <Navigation className="w-4 h-4 fill-white/20" />
-                  Dẫn đường 3D
+                  Dẫn đường
                 </button>
                 <button
                   id="simulate-route-btn"
                   type="button"
                   onClick={onStartSimulation}
-                  className={`flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl border text-xs font-bold transition-colors cursor-pointer ${
+                  className={`flex items-center justify-center gap-1.5 min-h-11 py-2.5 px-3 rounded-xl border text-xs font-bold transition-colors cursor-pointer ${
                     isDark
                       ? 'border-slate-700 bg-slate-800 text-slate-100 hover:bg-slate-700'
                       : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
                   }`}
-                  title="Chạy thử hành trình 3D để kiểm tra dẫn đường, tốc độ & cảnh báo"
+                  title="Chạy thử hành trình để kiểm tra dẫn đường, tốc độ & cảnh báo"
                 >
                   <Play className="w-3.5 h-3.5 text-blue-600 fill-blue-600" />
-                  Mô phỏng 3D
+                  Mô phỏng
                 </button>
               </div>
             </div>
@@ -1193,7 +1257,7 @@ export default function DirectionsPanel({
                           </span>
                         </div>
                         <p className={`text-[11px] truncate ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
-                          {idx === 0 ? 'Nhanh nhất • ' : `Tuyến ${idx + 1} • `}
+                          {idx === 0 ? 'Đề xuất • ' : `Tuyến ${idx + 1} • `}
                           qua {route.summary}
                         </p>
                       </div>
@@ -1299,6 +1363,14 @@ export default function DirectionsPanel({
                           }`}
                         >
                           {step.instruction}
+                          {step.sign && (
+                            <span className="block font-semibold text-emerald-700 dark:text-emerald-300">
+                              Theo biển {step.sign}
+                            </span>
+                          )}
+                          {step.laneHint && (
+                            <span className="block font-semibold">{step.laneHint}</span>
+                          )}
                         </p>
                         {(step.distance > 0 || (step.roundaboutExit && step.roundaboutExit > 0)) && (
                           <div className="flex items-center gap-2 flex-wrap mt-1">
@@ -1349,10 +1421,13 @@ export default function DirectionsPanel({
               <Navigation className="w-5 h-5" />
             </div>
             <p className={`text-sm font-semibold ${isDark ? 'text-slate-200' : 'text-slate-700'}`}>
-              Chọn điểm đi và điểm đến
+              {waypoints.length > 2
+                ? 'Chọn đủ các điểm hoặc xóa điểm trống'
+                : 'Chọn điểm đi và điểm đến'}
             </p>
             <p className={`text-xs mt-1.5 leading-relaxed ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
-              Hỗ trợ <strong>Ô tô, Xe máy (tránh cao tốc), Xe đạp &amp; Đi bộ</strong>. Nhấn trực tiếp lên bản đồ hoặc kéo thả điểm A/B.
+              Hỗ trợ <strong>Ô tô, Xe máy (tránh cao tốc), Xe đạp &amp; Đi bộ</strong>. Nhập địa
+              điểm, tọa độ hoặc chọn điểm trên bản đồ.
             </p>
           </div>
         )}

@@ -1,4 +1,4 @@
-import { CornerUpRight, Loader2, MapPin, X } from 'lucide-react';
+import { CornerUpRight, Loader2, MapPin, RefreshCw, X } from 'lucide-react';
 import type { CategoryItem, LatLng, Place } from '../types/map';
 import { formatDistance, haversineDistance } from '../utils/formatters';
 
@@ -9,6 +9,7 @@ interface ExplorePanelProps {
   mapCenter: LatLng;
   onSelectPlace: (place: Place) => void;
   onDirectionsTo: (place: Place) => void;
+  onRefresh: () => void;
   onClose: () => void;
   isDark?: boolean;
 }
@@ -20,6 +21,7 @@ export default function ExplorePanel({
   mapCenter,
   onSelectPlace,
   onDirectionsTo,
+  onRefresh,
   onClose,
   isDark = false,
 }: ExplorePanelProps) {
@@ -35,7 +37,7 @@ export default function ExplorePanel({
             {category.label} quanh đây
           </h2>
           <p className={`text-[11px] ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
-            {loading ? 'Đang tìm trong khu vực bản đồ...' : `${places.length} địa điểm gần bạn`}
+            {loading ? 'Đang tìm trong khu vực bản đồ...' : `${places.length} địa điểm trong khu vực`}
           </p>
         </div>
         <button
@@ -51,6 +53,16 @@ export default function ExplorePanel({
           <X className="w-5 h-5" />
         </button>
       </div>
+
+      <button
+        type="button"
+        disabled={loading}
+        onClick={onRefresh}
+        className="flex items-center justify-center gap-2 py-3 font-semibold text-xs text-blue-600 dark:text-blue-300 hover:underline disabled:opacity-50"
+      >
+        <RefreshCw size={14} />
+        Tìm lại ở khu vực này
+      </button>
 
       <div className="flex-1 overflow-y-auto map-scroll">
         {loading ? (

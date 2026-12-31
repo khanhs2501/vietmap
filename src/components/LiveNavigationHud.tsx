@@ -1,21 +1,11 @@
-import { memo } from 'react';
-import {
-  Loader2,
-  LocateFixed,
-  Volume2,
-  VolumeX,
-  X,
-} from 'lucide-react';
-import type {
-  CameraPerspective,
-  NavigationProgress,
-  RouteStep,
-} from '../types/map';
+import { memo, type ReactNode } from 'react';
+import { Loader2, LocateFixed, Volume2, VolumeX, X } from 'lucide-react';
+import type { NavigationProgress, RouteStep } from '../types/map';
 import { formatDistance, formatDuration, formatEta } from '../utils/formatters';
-import CameraPerspectiveSwitcher from './CameraPerspectiveSwitcher';
 import { ManeuverGlyph } from './ManeuverGlyph';
 
 interface LiveNavigationHudProps {
+  notice?: string;
   currentStep: RouteStep | null;
   nextStep: RouteStep | null;
   progress: NavigationProgress | null;
@@ -24,8 +14,7 @@ interface LiveNavigationHudProps {
   voiceEnabled: boolean;
   isSimulated: boolean;
   simSpeedMultiplier: number;
-  cameraPerspective: CameraPerspective;
-  onChangePerspective: (next: CameraPerspective) => void;
+  layerSwitcher?: ReactNode;
   onToggleVoice: () => void;
   onRecenter: () => void;
   onCycleSimSpeed: () => void;
@@ -33,6 +22,7 @@ interface LiveNavigationHudProps {
 }
 
 function LiveNavigationHud({
+  notice,
   currentStep,
   nextStep,
   progress,
@@ -41,8 +31,7 @@ function LiveNavigationHud({
   voiceEnabled,
   isSimulated,
   simSpeedMultiplier,
-  cameraPerspective,
-  onChangePerspective,
+  layerSwitcher,
   onToggleVoice,
   onRecenter,
   onCycleSimSpeed,
@@ -54,8 +43,7 @@ function LiveNavigationHud({
 
   return (
     <>
-      {/* Top Green Turn-by-Turn Banner */}
-      <div className="fixed top-3 left-3 right-3 md:left-1/2 md:-translate-x-1/2 md:w-full md:max-w-lg z-[1150] flex flex-col gap-1.5 animate-slide-down">
+      <div className="nav-banner fixed top-3 left-3 right-3 md:left-1/2 md:-translate-x-1/2 md:w-full md:max-w-lg z-[1150] flex flex-col gap-1.5 animate-slide-down">
         <div className="rounded-2xl bg-emerald-700 text-white shadow-2xl border border-emerald-500/40 overflow-hidden">
           <div className="flex items-center gap-3.5 px-4 py-3">
             <div className="w-14 h-14 rounded-2xl bg-emerald-800/90 border border-white/15 flex items-center justify-center shrink-0">
@@ -88,7 +76,7 @@ function LiveNavigationHud({
                 <>
                   <div className="flex items-center gap-2 flex-wrap">
                     <p className="text-xl font-extrabold tabular-nums leading-none">
-                      Còn {formatDistance(distToNext)}
+                      {progress ? `Còn ${formatDistance(distToNext)}` : 'Đang xác định vị trí…'}
                     </p>
                     {currentStep?.roundaboutExit && currentStep.roundaboutExit > 0 && (
                       <span className="px-2 py-0.5 rounded-full bg-white/20 text-[10px] font-bold tracking-wide text-emerald-50">
@@ -99,6 +87,16 @@ function LiveNavigationHud({
                   <p className="text-sm font-semibold text-emerald-50 leading-snug mt-1 line-clamp-2">
                     {currentStep?.instruction || 'Tiếp tục theo tuyến đường đã chọn'}
                   </p>
+                  {currentStep?.sign && (
+                    <p className="text-xs mt-1 font-semibold text-emerald-100">
+                      Theo biển {currentStep.sign}
+                    </p>
+                  )}
+                  {currentStep?.laneHint && (
+                    <p className="text-xs mt-1 font-semibold text-amber-200">
+                      {currentStep.laneHint}
+                    </p>
+                  )}
                 </>
               )}
             </div>
@@ -145,33 +143,34 @@ function LiveNavigationHud({
           </div>
         </div>
 
-        {/* One-tap 2D / 3D-3rd / 3D-1st Perspective Selector */}
-        <div className="flex justify-center">
-          <CameraPerspectiveSwitcher
-            value={cameraPerspective}
-            onChange={onChangePerspective}
-            compact
-            isDark
-          />
-        </div>
+        {notice && (
+          <p
+            role="alert"
+            className="rounded-xl px-3 py-2 text-xs font-semibold bg-amber-100 text-amber-950 shadow-sm"
+          >
+            {notice}
+          </p>
+        )}
+        {layerSwitcher}
       </div>
 
-      {/* Bottom Live Navigation Trip Bar */}
-      <div className="fixed bottom-3 left-3 right-3 md:left-1/2 md:-translate-x-1/2 md:w-full md:max-w-lg z-[1150] flex items-center justify-between gap-2.5 px-4 py-3 rounded-2xl bg-slate-900/96 text-white shadow-2xl border border-slate-700/80">
+      <div className="nav-trip fixed bottom-3 left-3 right-3 md:left-1/2 md:-translate-x-1/2 md:w-full md:max-w-lg z-[1150] flex items-center justify-between gap-2.5 px-4 py-3 rounded-2xl bg-slate-900/96 text-white shadow-2xl border border-slate-700/80">
         <div className="flex items-center gap-3 min-w-0 flex-1">
           <div className="min-w-0">
             <div className="flex items-baseline gap-2">
               <span className="text-xl font-extrabold text-emerald-400 tabular-nums">
-                {progress?.isArrived ? '0 phút' : formatDuration(remainingDur)}
+                {progress ? formatDuration(remainingDur) : '—'}
               </span>
               <span className="text-xs font-semibold text-slate-300 tabular-nums">
-                • {formatDistance(remainingDist)}
+                {progress && `· ${formatDistance(remainingDist)}`}
               </span>
             </div>
             <p className="text-[11px] text-slate-400 font-medium">
-              {progress?.isArrived
-                ? 'Đã đến điểm đến'
-                : `Dự kiến đến lúc ${formatEta(remainingDur)}`}
+              {progress
+                ? progress.isArrived
+                  ? 'Đã đến điểm đến'
+                  : `Dự kiến đến lúc ${formatEta(remainingDur)}`
+                : 'Đang chờ vị trí'}
             </p>
           </div>
         </div>
@@ -180,6 +179,7 @@ function LiveNavigationHud({
           {!autoFollow && (
             <button
               type="button"
+              aria-label="Căn giữa"
               onClick={onRecenter}
               className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-xs font-bold transition-colors cursor-pointer"
             >

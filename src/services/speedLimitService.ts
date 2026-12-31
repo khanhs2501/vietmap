@@ -1,5 +1,6 @@
 import type { CurrentSpeedLimit, LatLng, MapBounds, SpeedSign, TravelMode } from '../types/map';
 import { haversineDistance } from '../utils/formatters';
+import { queryOverpass } from './overpassClient';
 
 interface OverpassElement {
   type: 'node' | 'way';
@@ -8,10 +9,6 @@ interface OverpassElement {
   lon?: number;
   center?: { lat: number; lon: number };
   tags?: Record<string, string>;
-}
-
-interface OverpassResponse {
-  elements?: OverpassElement[];
 }
 
 interface ValhallaLocateEdge {
@@ -28,11 +25,6 @@ interface ValhallaLocateEdge {
 interface ValhallaLocateItem {
   edges?: ValhallaLocateEdge[];
 }
-
-const OVERPASS_ENDPOINTS = [
-  'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
-  'https://overpass-api.de/api/interpreter',
-];
 
 const signCache = new Map<string, SpeedSign[]>();
 const MAX_CACHE_CELLS = 40;
@@ -118,101 +110,85 @@ export async function fetchSpeedSignsInBounds(
   const signBbox = clampBox(bounds, 0.045, 0.06);
   const lightBbox = clampBox(bounds, 0.02, 0.025);
 
-  const cacheKey = `${signBbox}|${includeLights ? lightBbox : 'nolight'}`;
+  const cacheKey = `${camBbox}|${signBbox}|${includeLights ? lightBbox : 'nolight'}`;
   const cached = signCache.get(cacheKey);
   if (cached) return cached;
 
   // Partitioned Overpass query prevents dense traffic lights from crowding out cameras/maxspeed
   const queryParts = [
     '[out:json][timeout:9];',
-    `node["highway"="speed_camera"](${camBbox});out tags 25;`,
-    `node["enforcement"~"maxspeed|traffic_signals"](${camBbox});out tags 20;`,
-    `node["traffic_sign"~"maxspeed"](${signBbox});out tags 25;`,
-    `way["highway"]["maxspeed"](${signBbox});out center tags 45;`,
+    `node["highway"="speed_camera"](${camBbox});out body 25;`,
+    `node["enforcement"~"maxspeed|traffic_signals|red_light"](${camBbox});out body 20;`,
+    `node["traffic_sign"~"maxspeed"](${signBbox});out body 25;`,
+    `way["highway"]["maxspeed"](${signBbox});out body center 45;`,
   ];
   if (includeLights) {
-    queryParts.push(`node["highway"="traffic_signals"](${lightBbox});out tags 50;`);
+    queryParts.push(`node["highway"="traffic_signals"](${lightBbox});out body 50;`);
   }
-  const query = queryParts.join('');
 
-  for (const endpoint of OVERPASS_ENDPOINTS) {
-    const { signal, cleanup } = linkTimeout(10000, externalSignal);
-    try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-        body: `data=${encodeURIComponent(query)}`,
-        signal,
+  const elements = await queryOverpass<OverpassElement>(
+    queryParts.join(''),
+    10_000,
+    externalSignal,
+  );
+  if (!elements) return [];
+
+  const parsed: SpeedSign[] = [];
+  for (const el of elements) {
+    const lat = el.type === 'node' ? el.lat : el.center?.lat;
+    const lng = el.type === 'node' ? el.lon : el.center?.lon;
+    if (lat === undefined || lng === undefined) continue;
+    const tags = el.tags ?? {};
+
+    if (tags.highway === 'speed_camera' || tags.enforcement) {
+      const camLimit = parseOsmMaxspeed(tags.maxspeed);
+      const isRedLight =
+        tags.enforcement === 'traffic_signals' || tags.enforcement === 'red_light';
+      parsed.push({
+        id: `cam_${el.id}`,
+        lat,
+        lng,
+        kind: 'camera',
+        speedLimit: camLimit ?? undefined,
+        roadName: tags.name || undefined,
+        cameraNote: isRedLight
+          ? 'Camera phạt nguội đèn đỏ'
+          : 'Camera phạt nguội / bắn tốc độ',
       });
-      if (!res.ok) continue;
+      continue;
+    }
 
-      const data = (await res.json()) as OverpassResponse;
-      const elements = data.elements ?? [];
-      const parsed: SpeedSign[] = [];
+    if (tags.highway === 'traffic_signals') {
+      parsed.push({
+        id: `tl_${el.id}`,
+        lat,
+        lng,
+        kind: 'traffic_light',
+        roadName: tags.name || undefined,
+      });
+      continue;
+    }
 
-      for (const el of elements) {
-        const lat = el.type === 'node' ? el.lat : el.center?.lat;
-        const lng = el.type === 'node' ? el.lon : el.center?.lon;
-        if (lat === undefined || lng === undefined) continue;
-        const tags = el.tags ?? {};
-
-        if (tags.highway === 'speed_camera' || tags.enforcement) {
-          const camLimit = parseOsmMaxspeed(tags.maxspeed);
-          const isRedLight =
-            tags.enforcement === 'traffic_signals' || tags.enforcement === 'red_light';
-          parsed.push({
-            id: `cam_${el.id}`,
-            lat,
-            lng,
-            kind: 'camera',
-            speedLimit: camLimit ?? undefined,
-            roadName: tags.name || undefined,
-            cameraNote: isRedLight
-              ? 'Camera phạt nguội đèn đỏ'
-              : 'Camera phạt nguội / bắn tốc độ',
-          });
-          continue;
-        }
-
-        if (tags.highway === 'traffic_signals') {
-          parsed.push({
-            id: `tl_${el.id}`,
-            lat,
-            lng,
-            kind: 'traffic_light',
-            roadName: tags.name || undefined,
-          });
-          continue;
-        }
-
-        const speed = parseOsmMaxspeed(tags.maxspeed);
-        if (speed !== null) {
-          parsed.push({
-            id: `spd_${el.type}_${el.id}`,
-            lat,
-            lng,
-            kind: 'maxspeed',
-            speedLimit: speed,
-            roadName: tags.name || tags.ref || undefined,
-          });
-        }
-      }
-
-      const deduped = dedupeSigns(parsed);
-      if (signCache.size >= MAX_CACHE_CELLS) {
-        const oldest = signCache.keys().next().value;
-        if (oldest !== undefined) signCache.delete(oldest);
-      }
-      signCache.set(cacheKey, deduped);
-      return deduped;
-    } catch {
-      if (externalSignal?.aborted) return [];
-    } finally {
-      cleanup();
+    const speed = parseOsmMaxspeed(tags.maxspeed);
+    if (speed !== null) {
+      parsed.push({
+        id: `spd_${el.type}_${el.id}`,
+        lat,
+        lng,
+        kind: 'maxspeed',
+        speedLimit: speed,
+        roadName: tags.name || tags.ref || undefined,
+      });
     }
   }
 
-  return [];
+  const deduped = dedupeSigns(parsed);
+  if (signCache.size >= MAX_CACHE_CELLS) {
+    const oldest = signCache.keys().next().value;
+    if (oldest !== undefined) signCache.delete(oldest);
+  }
+  signCache.set(cacheKey, deduped);
+  return deduped;
 }
 
 function estimateLimitFromRoadClass(

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ToastMessage, ToastType } from '../types/map';
 import { generateId } from '../utils/formatters';
 
-const MAX_TOASTS = 4;
+const MAX_TOASTS = 2;
 
 export function useToast() {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);

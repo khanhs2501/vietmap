@@ -25,3 +25,4 @@ coverage/
 *.map
 *.d.ts
 *.tsbuildinfo
+public/

@@ -9,6 +9,7 @@ import {
   Bookmark,
   Trash2,
   Loader2,
+  Compass,
 } from 'lucide-react';
 import type { LatLng, MapBounds, Place } from '../types/map';
 import { useDebounce } from '../hooks/useDebounce';
@@ -245,10 +246,10 @@ export default function SearchBar({
   };
 
   return (
-    <div ref={containerRef} className="relative w-full">
+    <div ref={containerRef} className="relative w-full shrink-0">
       <div
-        className={`flex items-center gap-1.5 rounded-2xl border shadow-lg backdrop-blur-md transition-all ${
-          compact ? 'px-2 py-1.5' : 'px-2.5 py-2'
+        className={`search-dock flex items-center gap-1.5 rounded-2xl border shadow-lg backdrop-blur-md transition-all ${
+          compact ? 'px-1.5 py-1.5' : 'flex-wrap p-3'
         } ${
           focused
             ? isDark
@@ -259,6 +260,15 @@ export default function SearchBar({
               : 'bg-white/97 border-slate-200/90 hover:border-slate-300'
         }`}
       >
+        {!compact && (
+          <div className="flex flex-1 items-center gap-2">
+            <span className="brand-mark">
+              <Compass size={21} strokeWidth={2.2} />
+            </span>
+            <span className="text-lg font-bold tracking-tight">Bản Đồ Việt</span>
+          </div>
+        )}
+
         <button
           id="open-saved-btn"
           type="button"
@@ -266,7 +276,7 @@ export default function SearchBar({
             setFocused(false);
             onOpenSaved();
           }}
-          className={`p-2 rounded-xl transition-colors shrink-0 cursor-pointer ${
+          className={`flex gap-1.5 items-center p-2 rounded-xl transition-colors shrink-0 cursor-pointer ${
             isDark
               ? 'text-slate-300 hover:bg-slate-800 hover:text-blue-400'
               : 'text-slate-600 hover:bg-slate-100 hover:text-blue-600'
@@ -275,12 +285,17 @@ export default function SearchBar({
           aria-label="Mở địa điểm đã lưu và lịch sử"
         >
           <Bookmark className="w-4.5 h-4.5" />
+          {!compact && <span className="text-xs font-semibold">Đã lưu</span>}
         </button>
 
-        <div className="flex-1 flex items-center min-w-0">
-          <Search
-            className={`w-4 h-4 shrink-0 mr-2 ${isDark ? 'text-slate-400' : 'text-slate-400'}`}
-          />
+        <div
+          className={`flex items-center min-w-0 ${
+            compact
+              ? 'flex-1'
+              : 'order-last w-full mt-1.5 rounded-xl px-3 py-3 border border-slate-400/20 bg-slate-400/10'
+          }`}
+        >
+          <Search className="w-4 h-4 shrink-0 mr-2 text-slate-400" />
           <input
             ref={inputRef}
             id="map-search-input"
@@ -288,44 +303,52 @@ export default function SearchBar({
             value={query}
             onFocus={() => setFocused(true)}
             onChange={(e) => {
+              setActiveIndex(-1);
+              setHasSearched(false);
               onQueryChange(e.target.value);
               setFocused(true);
             }}
-            onKeyDown={handleKeyDown}
-            placeholder="Tìm địa điểm, 'cây xăng gần đây', link Maps..."
-            className={`w-full bg-transparent text-sm outline-none placeholder:text-slate-400 ${
+            onKeyDown={(e) => {
+              if (!e.nativeEvent.isComposing) handleKeyDown(e);
+            }}
+            enterKeyHint="search"
+            placeholder={compact ? 'Địa điểm, tọa độ' : 'Tìm địa điểm, địa chỉ hoặc tọa độ'}
+            aria-controls={showDropdown ? 'map-suggestions' : undefined}
+            aria-autocomplete="list"
+            aria-expanded={showDropdown}
+            role="combobox"
+            className={`w-full min-w-0 bg-transparent text-sm outline-none placeholder:text-slate-500 ${
               isDark ? 'text-slate-100' : 'text-slate-800'
             }`}
             autoComplete="off"
-            aria-label="Tìm kiếm địa điểm"
+            aria-label="Tìm kiếm địa điểm hoặc tọa độ"
           />
+          {loading && <Loader2 className="w-4 h-4 text-blue-500 animate-spin shrink-0 mx-1" />}
+          {query && !loading && (
+            <button
+              type="button"
+              onClick={() => {
+                onQueryChange('');
+                setResults([]);
+                setHasSearched(false);
+                inputRef.current?.focus();
+              }}
+              className={`p-1.5 rounded-full transition-colors shrink-0 cursor-pointer ${
+                isDark
+                  ? 'text-slate-400 hover:text-slate-100 hover:bg-slate-800'
+                  : 'text-slate-400 hover:text-slate-700 hover:bg-slate-100'
+              }`}
+              aria-label="Xóa từ khóa tìm kiếm"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
+          {!compact && !query && !focused && (
+            <kbd className="ml-2 border border-slate-400/30 rounded-md px-1.5 text-xs opacity-70">
+              /
+            </kbd>
+          )}
         </div>
-
-        {loading && <Loader2 className="w-4 h-4 text-blue-500 animate-spin shrink-0 mx-1" />}
-
-        {query && !loading && (
-          <button
-            type="button"
-            onClick={() => {
-              onQueryChange('');
-              setResults([]);
-              setHasSearched(false);
-              inputRef.current?.focus();
-            }}
-            className={`p-1.5 rounded-full transition-colors shrink-0 cursor-pointer ${
-              isDark
-                ? 'text-slate-400 hover:text-slate-100 hover:bg-slate-800'
-                : 'text-slate-400 hover:text-slate-700 hover:bg-slate-100'
-            }`}
-            aria-label="Xóa từ khóa tìm kiếm"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        )}
-
-        <div
-          className={`w-px h-6 mx-0.5 shrink-0 ${isDark ? 'bg-slate-700' : 'bg-slate-200'}`}
-        />
 
         <button
           id="open-directions-btn"
@@ -345,16 +368,21 @@ export default function SearchBar({
 
       {showDropdown && (
         <div
-          className={`absolute top-full left-0 right-0 mt-2 rounded-2xl border shadow-2xl overflow-hidden z-[1200] max-h-[60vh] overflow-y-auto map-scroll animate-slide-down ${
+          className={`absolute top-full left-0 -right-14 md:right-0 mt-2 rounded-2xl border shadow-2xl overflow-hidden z-[1200] max-h-[60vh] overflow-y-auto map-scroll animate-slide-down ${
             isDark
               ? 'bg-slate-900/98 border-slate-700/80 text-slate-100'
               : 'bg-white border-slate-200/90 text-slate-800'
           }`}
+          id="map-suggestions"
           role="listbox"
           aria-label="Gợi ý địa điểm"
         >
           {isShowingEmptyPanel ? (
             <div>
+              <p className="px-4 py-3 text-xs text-slate-600 dark:text-slate-300 border-b border-slate-400/20">
+                Nhập vĩ độ, kinh độ ·{' '}
+                <span className="font-semibold tabular-nums">12.40104, 108.35587</span>
+              </p>
               {favorites.length > 0 && (
                 <div className="py-1.5">
                   <div
@@ -493,10 +521,10 @@ export default function SearchBar({
               {favorites.length === 0 && history.length === 0 && (
                 <div className="px-4 py-6 text-center">
                   <p className={`text-sm font-medium ${isDark ? 'text-slate-300' : 'text-slate-600'}`}>
-                    Tìm thông minh không dấu, viết tắt hoặc dán link bản đồ
+                    Tìm theo tên, địa chỉ hoặc dán liên kết bản đồ
                   </p>
                   <p className={`text-xs mt-1 leading-relaxed ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
-                    Ví dụ: Hồ Hoàn Kiếm, ĐH Bách Khoa, cây xăng gần đây, hoặc link Google Maps
+                    Nhấn giữ trên bản đồ để ghim một vị trí.
                   </p>
                 </div>
               )}

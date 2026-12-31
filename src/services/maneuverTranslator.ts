@@ -18,6 +18,7 @@ export interface OsrmStepRaw {
   distance: number;
   duration: number;
   maneuver: OsrmManeuverRaw;
+  intersections?: { lanes?: { valid?: boolean }[] }[];
 }
 
 export interface TranslateManeuverOptions {

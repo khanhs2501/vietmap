@@ -21,11 +21,16 @@ import {
   buildMapLibreStyle,
   computeRouteLookaheadBearing,
   getCamera3DPreset,
+  mobileSheetPadding,
   NAV_ZOOM_HOLD_MS,
   resolveNavigationZoom,
   resolveTravelHeading,
   shortestAngleDelta,
+  stepSmoothNavCamera,
 } from '../../utils/camera3d';
+import { parseCustomCameraGeoJson } from '../../utils/customCameras';
+import { analyzeRouteTolls, formatVnd } from '../tollService';
+import { classifyGeolocationError } from '../../hooks/useGeolocation';
 import {
   addWaypointStop,
   moveWaypointBy,
@@ -539,4 +544,206 @@ describe('smart Vietnamese place search helpers', () => {
     expect(ranked[0].id).toBe('vn_ho_hoan_kiem');
   });
 });
+
+describe('parseCustomCameraGeoJson', () => {
+  test('parses valid cameras, validates maxspeed bounds, and deduplicates coordinates', () => {
+    const raw = JSON.stringify({
+      type: 'FeatureCollection',
+      features: [
+        {
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [105.854165, 21.028511] },
+          properties: { maxspeed: 60 },
+        },
+        {
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [105.854165, 21.028511] },
+          properties: { maxspeed: 50 },
+        },
+        {
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [106.7009, 10.7769] },
+          properties: { maxspeed: 220 },
+        },
+        {
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [108.2022, 16.0544] },
+          properties: { maxspeed: 5 },
+        },
+      ],
+    });
+    const parsed = parseCustomCameraGeoJson(raw);
+    expect(parsed.length).toBe(3);
+    expect(parsed[0].speedLimit).toBe(50);
+    expect(parsed[0].kind).toBe('camera');
+    expect(parsed[1].speedLimit).toBeUndefined();
+    expect(parsed[2].speedLimit).toBeUndefined();
+  });
+
+  test('rejects invalid GeoJSON collections and coordinates', () => {
+    expect(() => parseCustomCameraGeoJson('{"type":"FeatureCollection","features":[]}')).toThrow();
+    expect(() => parseCustomCameraGeoJson('{"type":"Point","coordinates":[0,0]}')).toThrow();
+    expect(() =>
+      parseCustomCameraGeoJson(
+        JSON.stringify({
+          type: 'FeatureCollection',
+          features: [{ type: 'Feature', geometry: { type: 'LineString', coordinates: [] } }],
+        }),
+      ),
+    ).toThrow();
+    expect(() =>
+      parseCustomCameraGeoJson(
+        JSON.stringify({
+          type: 'FeatureCollection',
+          features: [{ type: 'Feature', geometry: { type: 'Point', coordinates: [200, 21] } }],
+        }),
+      ),
+    ).toThrow();
+  });
+});
+
+describe('urlSync edge cases', () => {
+  test('supports nohw=1, globe zoom 0.8, malformed percent encoding, and rejects >8 waypoints', () => {
+    const query = buildUrlQuery({
+      lat: 21.0,
+      lng: 105.8,
+      zoom: 0.8,
+      layer: 'standard',
+      directions: {
+        mode: 'driving',
+        avoidHighways: true,
+        waypoints: [
+          { lat: 21.0, lng: 105.8, name: 'Điểm A' },
+          { lat: 20.8, lng: 106.7, name: 'Điểm B' },
+        ],
+      },
+    });
+    expect(query).toContain('nohw=1');
+    const parsed = parseUrlState(query);
+    expect(parsed.zoom).toBeCloseTo(0.8, 1);
+    expect(parsed.directions?.avoidHighways).toBe(true);
+
+    const malformed = parseUrlState('?wp=21.0,105.8;20.8,106.7&wpn=%25E0%25A4%25A|Hải%20Phòng');
+    expect(malformed.directions?.waypoints[0].name).toBe('%E0%A4%A');
+    expect(malformed.directions?.waypoints[1].name).toBe('Hải Phòng');
+
+    const rawInvalid = parseUrlState('?wp=21.0,105.8;20.8,106.7&wpn=%E0%A4%A|B');
+    expect(rawInvalid.directions?.waypoints[0].name.length).toBeGreaterThan(0);
+
+    const ninePts = Array.from({ length: 9 }, (_, i) => `21.${i},105.${i}`).join(';');
+    expect(parseUrlState(`?wp=${ninePts}`).directions).toBeUndefined();
+  });
+});
+
+describe('mobileSheetPadding and stepSmoothNavCamera', () => {
+  test('clamps mobile sheet padding for normal and short viewports', () => {
+    expect(mobileSheetPadding(800)).toBe(436);
+    expect(mobileSheetPadding(500)).toBe(345);
+  });
+
+  test('smoothly wraps bearing 355->5, respects lockZoom, and stops when converged', () => {
+    const current = {
+      lng: 105.8,
+      lat: 21.0,
+      bearing: 355,
+      heading: 355,
+      zoom: 14.5,
+      pitch: 62,
+      paddingTop: 200,
+      paddingBottom: 96,
+    };
+    const target = {
+      ...current,
+      bearing: 5,
+      heading: 5,
+      zoom: 17.4,
+    };
+    const step = stepSmoothNavCamera(current, target, 0.016, { lockZoom: true });
+    expect(step.changed).toBe(true);
+    expect(step.state.bearing).toBeGreaterThan(355);
+    expect(step.state.zoom).toBe(14.5);
+
+    const done = stepSmoothNavCamera(current, current, 0.016);
+    expect(done.changed).toBe(false);
+  });
+});
+
+describe('tollService', () => {
+  test('formats VND prices and analyzes closed ETC + open bridge tolls', () => {
+    expect(formatVnd(41000)).toBe('41.000đ');
+    expect(formatVnd(210000)).toBe('210.000đ');
+    expect(formatVnd(0)).toBe('0đ');
+
+    const route: RouteOption = {
+      id: 'hn_hp_bridge',
+      summary: 'CT.04 – Cầu Bạch Đằng',
+      distance: 105_000,
+      duration: 5400,
+      coordinates: [
+        [20.9968, 105.9445],
+        [20.9163, 106.0504],
+        [20.8588, 106.3086],
+        [20.8184, 106.5646],
+        [20.7931, 106.7094],
+        [20.8318, 106.7848],
+      ],
+      bounds: [
+        [20.7931, 105.9445],
+        [20.9968, 106.7848],
+      ],
+      steps: [],
+    };
+    const booths = analyzeRouteTolls(route);
+    expect(booths.some((b) => b.name.includes('đầu tuyến') && b.boothRole === 'entry')).toBe(true);
+    const exit = booths.find((b) => b.name.includes('cuối tuyến'));
+    expect(exit?.boothRole).toBe('exit');
+    expect(exit?.feeVnd).toBeGreaterThan(100_000);
+    const bridge = booths.find((b) => b.name.includes('Bạch Đằng'));
+    expect(bridge?.feeVnd).toBe(41_000);
+  });
+});
+
+describe('classifyGeolocationError', () => {
+  test('distinguishes insecure HTTP, OS GPS off with granted permission, policy block, and timeout', () => {
+    const insecure = classifyGeolocationError(1, 'Only secure origins', {
+      isSecureContext: false,
+      browserPermission: 'prompt',
+    });
+    expect(insecure.message).toContain('HTTPS');
+
+    const osOff = classifyGeolocationError(1, 'User denied', {
+      isSecureContext: true,
+      browserPermission: 'granted',
+    });
+    expect(osOff.message).toContain('Dịch vụ vị trí');
+    expect(osOff.nextPermission).toBeNull();
+
+    const policy = classifyGeolocationError(1, 'Geolocation has been disabled by permissions policy', {
+      isSecureContext: true,
+      browserPermission: 'prompt',
+    });
+    expect(policy.message).toContain('chính sách');
+
+    const denied = classifyGeolocationError(1, 'User denied Geolocation', {
+      isSecureContext: true,
+      browserPermission: 'prompt',
+    });
+    expect(denied.nextPermission).toBe('denied');
+
+    expect(
+      classifyGeolocationError(2, 'Unavailable', {
+        isSecureContext: true,
+        browserPermission: 'granted',
+      }).message,
+    ).toContain('tín hiệu');
+
+    expect(
+      classifyGeolocationError(3, 'Timeout', {
+        isSecureContext: true,
+        browserPermission: 'granted',
+      }).message,
+    ).toContain('Quá thời gian');
+  });
+});
+
 

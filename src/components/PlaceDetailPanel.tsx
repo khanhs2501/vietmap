@@ -28,7 +28,7 @@ export default function PlaceDetailPanel({
   isDark = false,
 }: PlaceDetailPanelProps) {
   return (
-    <div className="flex flex-col">
+    <div className="flex flex-col min-h-0 overflow-y-auto map-scroll">
       <div className="flex items-start justify-between gap-3 px-4 pt-4 pb-2">
         <div className="min-w-0 flex-1">
           {place.category && (
@@ -76,7 +76,7 @@ export default function PlaceDetailPanel({
           className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700 transition-colors cursor-pointer shadow-sm"
         >
           <CornerUpRight className="w-4 h-4" />
-          Chỉ đường đến
+          Đến đây
         </button>
 
         <button

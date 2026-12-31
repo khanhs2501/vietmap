@@ -51,6 +51,11 @@ interface ValhallaManeuverRaw {
   end_shape_index: number;
   roundabout_exit_count?: number;
   bearing_after?: number;
+  sign?: {
+    exit_number_elements?: { text?: string }[];
+    exit_toward_elements?: { text?: string }[];
+    guide_toward_elements?: { text?: string }[];
+  };
 }
 
 interface ValhallaLegRaw {
@@ -87,20 +92,9 @@ const OSRM_MODE_ENDPOINTS: Record<Exclude<TravelMode, 'motorcycle'>, string[]> =
     'https://routing.openstreetmap.de/routed-car/route/v1/driving',
     'https://router.project-osrm.org/route/v1/driving',
   ],
-  cycling: [
-    'https://routing.openstreetmap.de/routed-bike/route/v1/bike',
-    'https://router.project-osrm.org/route/v1/cycling',
-  ],
-  walking: [
-    'https://routing.openstreetmap.de/routed-foot/route/v1/foot',
-    'https://router.project-osrm.org/route/v1/foot',
-  ],
+  cycling: ['https://routing.openstreetmap.de/routed-bike/route/v1/bike'],
+  walking: ['https://routing.openstreetmap.de/routed-foot/route/v1/foot'],
 };
-
-const MOTORCYCLE_FALLBACK_ENDPOINTS = [
-  'https://routing.openstreetmap.de/routed-car/route/v1/driving',
-  'https://router.project-osrm.org/route/v1/driving',
-];
 
 function computeBounds(coords: [number, number][]): [[number, number], [number, number]] {
   let minLat = coords[0][0];
@@ -243,7 +237,17 @@ function linkTimeout(timeoutMs: number, externalSignal?: AbortSignal) {
   };
 }
 
-function parseOsrmRoutes(rawRoutes: OsrmRouteRaw[], adjustForMotorbike = false): RouteOption[] {
+function extractOsrmLaneHint(step: OsrmStepRaw): string | undefined {
+  const lanes = step.intersections?.[0]?.lanes;
+  if (!lanes || lanes.length < 2) return undefined;
+  const validIndices = lanes.flatMap((lane, idx) => (lane.valid ? [idx + 1] : []));
+  if (validIndices.length > 0 && validIndices.length !== lanes.length) {
+    return `Làn ${validIndices.join(', ')} từ trái`;
+  }
+  return undefined;
+}
+
+function parseOsrmRoutes(rawRoutes: OsrmRouteRaw[]): RouteOption[] {
   return rawRoutes.map((route, routeIdx) => {
     const coordinates: [number, number][] = route.geometry.coordinates.map(([lng, lat]) => [
       lat,
@@ -251,7 +255,6 @@ function parseOsrmRoutes(rawRoutes: OsrmRouteRaw[], adjustForMotorbike = false):
     ]);
     const steps: RouteStep[] = [];
     const totalLegs = route.legs.length;
-    let adjustedTotalDuration = 0;
 
     route.legs.forEach((leg, legIndex) => {
       const legSteps = leg.steps ?? [];
@@ -266,21 +269,16 @@ function parseOsrmRoutes(rawRoutes: OsrmRouteRaw[], adjustForMotorbike = false):
             stopNumber: legIndex + 1,
           });
         const [stepLng, stepLat] = step.maneuver.location;
-
-        let stepDuration = step.duration;
-        if (adjustForMotorbike && step.distance > 0 && step.duration > 0) {
-          // Cap motorbike speed at ~52 km/h (14.4 m/s) with mild urban agility factor
-          const minDurationAtCap = step.distance / 14.4;
-          stepDuration = Math.max(minDurationAtCap, step.duration * 0.92);
-        }
-        adjustedTotalDuration += stepDuration;
+        const laneHint = extractOsrmLaneHint(step);
 
         steps.push({
           id: `r${routeIdx}_l${legIndex}_s${stepIndex}`,
           instruction,
+          sign: step.destinations,
+          ...(laneHint ? { laneHint } : {}),
           roadName: step.name?.trim() || step.ref?.trim() || '',
           distance: step.distance,
-          duration: stepDuration,
+          duration: step.duration,
           location: { lat: stepLat, lng: stepLng },
           iconType,
           legIndex,
@@ -291,20 +289,15 @@ function parseOsrmRoutes(rawRoutes: OsrmRouteRaw[], adjustForMotorbike = false):
       });
     });
 
-    const finalDuration =
-      adjustForMotorbike && adjustedTotalDuration > 0
-        ? adjustedTotalDuration
-        : route.duration;
-
     return {
+      provider: 'OSRM',
       id: `route_${routeIdx}`,
       summary: buildOsrmRouteSummary(route.legs, routeIdx),
       distance: route.distance,
-      duration: finalDuration,
+      duration: route.duration,
       coordinates,
       steps,
       bounds: computeBounds(coordinates),
-      avoidsHighway: adjustForMotorbike ? undefined : false,
     };
   });
 }
@@ -331,7 +324,16 @@ function parseValhallaTrip(trip: ValhallaTripRaw, routeIdx: number): RouteOption
           : exitMatch
             ? Number.parseInt(exitMatch[1], 10)
             : undefined;
+      const sign =
+        [
+          m.sign?.exit_number_elements?.[0]?.text,
+          m.sign?.exit_toward_elements?.[0]?.text ?? m.sign?.guide_toward_elements?.[0]?.text,
+        ]
+          .filter(Boolean)
+          .join(' · ') || undefined;
+
       steps.push({
+        sign,
         id: `vh_r${routeIdx}_l${legIndex}_s${stepIdx}`,
         instruction: cleanInstruction,
         roadName: m.street_names?.join(' / ') || '',
@@ -357,6 +359,7 @@ function parseValhallaTrip(trip: ValhallaTripRaw, routeIdx: number): RouteOption
         ];
 
   return {
+    provider: 'Valhalla',
     id: `vh_route_${routeIdx}`,
     summary: buildValhallaSummary(trip, routeIdx),
     distance: trip.summary.length * 1000,
@@ -364,7 +367,8 @@ function parseValhallaTrip(trip: ValhallaTripRaw, routeIdx: number): RouteOption
     coordinates: allCoords,
     steps,
     bounds,
-    avoidsHighway: !trip.summary.has_highway,
+    avoidsHighway:
+      typeof trip.summary.has_highway === 'boolean' ? !trip.summary.has_highway : undefined,
     hasFerry: Boolean(trip.summary.has_ferry),
     hasToll: Boolean(trip.summary.has_toll),
   };
@@ -372,6 +376,7 @@ function parseValhallaTrip(trip: ValhallaTripRaw, routeIdx: number): RouteOption
 
 export interface RouteCalculationOptions {
   avoidHighways?: boolean;
+  refresh?: boolean;
 }
 
 async function calculateValhallaRoutes(
@@ -500,7 +505,6 @@ async function calculateValhallaRoutes(
 async function calculateOsrmRoutes(
   points: LatLng[],
   endpoints: string[],
-  adjustForMotorbike: boolean,
   externalSignal?: AbortSignal,
 ): Promise<RouteOption[]> {
   const coordString = points.map((p) => `${p.lng.toFixed(6)},${p.lat.toFixed(6)}`).join(';');
@@ -548,7 +552,7 @@ async function calculateOsrmRoutes(
         continue;
       }
 
-      return parseOsrmRoutes(data.routes, adjustForMotorbike);
+      return parseOsrmRoutes(data.routes);
     } catch (err) {
       if (externalSignal?.aborted) {
         throw new RoutingError('ABORTED', 'Đã hủy tính lộ trình.');
@@ -574,7 +578,34 @@ async function calculateOsrmRoutes(
   );
 }
 
-export async function calculateRoutes(
+async function withRetry<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  const startedAt = Date.now();
+  try {
+    return await fn();
+  } catch (err) {
+    if (
+      signal?.aborted ||
+      Date.now() - startedAt > 4000 ||
+      (err instanceof RoutingError && err.code !== 'NETWORK')
+    ) {
+      throw err;
+    }
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(new RoutingError('ABORTED', 'Đã hủy tính lộ trình.'));
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, 600);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+    return fn();
+  }
+}
+
+async function fetchRoutesUncached(
   points: LatLng[],
   mode: TravelMode,
   externalSignal?: AbortSignal,
@@ -583,14 +614,30 @@ export async function calculateRoutes(
   if (points.length < 2) {
     throw new RoutingError('INVALID_POINTS', 'Cần ít nhất điểm đi và điểm đến để tính lộ trình.');
   }
+  if (externalSignal?.aborted) {
+    throw new RoutingError('ABORTED', 'Đã hủy tính lộ trình.');
+  }
 
-  if (mode === 'driving') {
+  if (mode === 'driving' || mode === 'motorcycle') {
+    const isMoto = mode === 'motorcycle';
     try {
-      return await calculateValhallaRoutes(
-        points,
-        'auto',
+      const routes = await withRetry(
+        () =>
+          calculateValhallaRoutes(
+            points,
+            isMoto ? 'motorcycle' : 'auto',
+            externalSignal,
+            Boolean(options?.avoidHighways),
+          ),
         externalSignal,
-        Boolean(options?.avoidHighways),
+      );
+      if (!isMoto && !options?.avoidHighways) return routes;
+      const verifiedNoHighway = routes.filter((r) => r.avoidsHighway === true);
+      if (verifiedNoHighway.length > 0) return verifiedNoHighway;
+      if (!isMoto) return routes;
+      throw new RoutingError(
+        'NO_ROUTE',
+        'Chưa xác minh được tuyến xe máy tránh cao tốc. Hãy thử đổi điểm đi hoặc điểm đến.',
       );
     } catch (err) {
       if (externalSignal?.aborted) {
@@ -599,25 +646,58 @@ export async function calculateRoutes(
       if (err instanceof RoutingError && err.code === 'NO_ROUTE') {
         throw err;
       }
-      // Graceful fallback to standard OSRM driving route (avoidsHighway: false)
-      return calculateOsrmRoutes(points, OSRM_MODE_ENDPOINTS.driving, false, externalSignal);
+      if (isMoto) {
+        throw new RoutingError(
+          'NETWORK',
+          'Dịch vụ chỉ đường xe máy tạm gián đoạn. Vui lòng thử lại sau.',
+        );
+      }
     }
   }
 
-  if (mode === 'motorcycle') {
-    try {
-      return await calculateValhallaRoutes(points, 'motorcycle', externalSignal);
-    } catch (err) {
-      if (externalSignal?.aborted) {
-        throw new RoutingError('ABORTED', 'Đã hủy tính lộ trình.');
-      }
-      if (err instanceof RoutingError && err.code === 'NO_ROUTE') {
-        throw err;
-      }
-      // Graceful fallback to OSRM with realistic motorbike speed cap
-      return calculateOsrmRoutes(points, MOTORCYCLE_FALLBACK_ENDPOINTS, true, externalSignal);
-    }
+  const endpoints = OSRM_MODE_ENDPOINTS[mode];
+  const runOsrm = () => calculateOsrmRoutes(points, endpoints, externalSignal);
+  return endpoints.length > 1 ? runOsrm() : withRetry(runOsrm, externalSignal);
+}
+
+const routeCache = new Map<string, { routes: RouteOption[]; expires: number }>();
+
+export async function calculateRoutes(
+  points: LatLng[],
+  mode: TravelMode,
+  externalSignal?: AbortSignal,
+  options?: RouteCalculationOptions,
+): Promise<RouteOption[]> {
+  if (externalSignal?.aborted) {
+    throw new RoutingError('ABORTED', 'Đã hủy tính lộ trình.');
   }
 
-  return calculateOsrmRoutes(points, OSRM_MODE_ENDPOINTS[mode], false, externalSignal);
+  const cacheKey = JSON.stringify([
+    mode,
+    Boolean(options?.avoidHighways),
+    points.map((p) => [p.lat, p.lng]),
+  ]);
+  const cached = routeCache.get(cacheKey);
+  if (cached && cached.expires > Date.now() && !options?.refresh) {
+    return cached.routes;
+  }
+
+  const routes = await fetchRoutesUncached(points, mode, externalSignal, options);
+  if (externalSignal?.aborted) {
+    throw new RoutingError('ABORTED', 'Đã hủy tính lộ trình.');
+  }
+  if (routes.some((r) => r.coordinates.length < 2 || r.steps.length === 0)) {
+    throw new RoutingError('NO_ROUTE', 'Dữ liệu tuyến chưa đầy đủ. Vui lòng thử lại.');
+  }
+
+  if (routeCache.size >= 12) {
+    const oldest = routeCache.keys().next().value;
+    if (oldest !== undefined) routeCache.delete(oldest);
+  }
+  const isDrivingFallback = mode === 'driving' && routes[0]?.provider === 'OSRM';
+  routeCache.set(cacheKey, {
+    routes,
+    expires: Date.now() + (isDrivingFallback ? 15_000 : 120_000),
+  });
+  return routes;
 }

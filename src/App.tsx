@@ -5,6 +5,7 @@ import type {
   CategoryItem,
   ContextMenuState,
   CurrentSpeedLimit,
+  DeviationEntry,
   LatLng,
   LiveGpsFix,
   MapBounds,
@@ -22,13 +23,13 @@ import type {
   Waypoint,
 } from './types/map';
 import MapView, { type FitBoundsTarget, type FlyTarget } from './components/MapView';
+import MapErrorBoundary from './components/MapErrorBoundary';
 import SearchBar from './components/SearchBar';
 import CategoryBar from './components/CategoryBar';
 import ExplorePanel from './components/ExplorePanel';
 import PlaceDetailPanel from './components/PlaceDetailPanel';
 import DirectionsPanel from './components/DirectionsPanel';
 import LayerSwitcher from './components/LayerSwitcher';
-import CameraPerspectiveSwitcher from './components/CameraPerspectiveSwitcher';
 import LocationPermissionPrompt from './components/LocationPermissionPrompt';
 import MapContextMenu from './components/MapContextMenu';
 import SavedPlacesPanel from './components/SavedPlacesPanel';
@@ -155,6 +156,33 @@ export default function App() {
     return 'search';
   });
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [isMobileViewport, setIsMobileViewport] = useState(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(width < 48rem)').matches : false,
+  );
+  useEffect(() => {
+    const mq = window.matchMedia('(width < 48rem)');
+    const onChange = () => setIsMobileViewport(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const syncViewportVars = () => {
+      document.documentElement.style.setProperty('--visible-height', `${vv.height}px`);
+      document.documentElement.style.setProperty(
+        '--keyboard-inset',
+        `${Math.max(0, window.innerHeight - vv.height - vv.offsetTop)}px`,
+      );
+    };
+    syncViewportVars();
+    vv.addEventListener('resize', syncViewportVars);
+    vv.addEventListener('scroll', syncViewportVars);
+    return () => {
+      vv.removeEventListener('resize', syncViewportVars);
+      vv.removeEventListener('scroll', syncViewportVars);
+    };
+  }, []);
   const [mobileSnap, setMobileSnap] = useState<MobileSheetSnap>('half');
 
   const [searchQuery, setSearchQuery] = useState(initialUrl.selectedPlace?.name ?? '');
@@ -163,7 +191,7 @@ export default function App() {
   );
   const [loadingReversePlace, setLoadingReversePlace] = useState(false);
 
-  // Quick inspect card on left-click empty map spot
+  // Quick inspect card on long-press empty map spot
   const [quickInspectPlace, setQuickInspectPlace] = useState<Place | null>(null);
   const [loadingQuickInspect, setLoadingQuickInspect] = useState(false);
 
@@ -209,11 +237,23 @@ export default function App() {
   const [activeStep, setActiveStep] = useState<RouteStep | null>(null);
   const [loadingRoute, setLoadingRoute] = useState(false);
   const [routeError, setRouteError] = useState<string | null>(null);
+  const forceRouteRefreshRef = useRef(false);
   const [routeRetryToken, setRouteRetryToken] = useState(0);
   const [routeTolls, setRouteTolls] = useState<RouteTollBooth[]>([]);
 
   // Live navigation & speedometer state
+  const [useBasicMap, setUseBasicMap] = useState(() => {
+    const conn = (
+      navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }
+    ).connection;
+    return (
+      !navigator.onLine ||
+      Boolean(conn?.saveData) ||
+      ['slow-2g', '2g'].includes(conn?.effectiveType ?? '')
+    );
+  });
   const webglSupported = useMemo(() => isWebGLSupported(), []);
+  const use3D = webglSupported && !useBasicMap;
   const [cameraPerspective, setCameraPerspective] = useState<CameraPerspective>('2d');
   const [followHeading, setFollowHeading] = useState<boolean>(true);
   const [locationPromptDismissed, setLocationPromptDismissed] = useState(false);
@@ -225,6 +265,15 @@ export default function App() {
   const [simSpeedMultiplier, setSimSpeedMultiplier] = useState(1);
   const [simulatedFix, setSimulatedFix] = useState<LiveGpsFix | null>(null);
 
+  const [customCameras, setCustomCameras] = useLocalStorage<SpeedSign[]>('vietmaps_cameras_v1', []);
+  const [deviationLogEnabled, setDeviationLogEnabled] = useLocalStorage<boolean>(
+    'vietmaps_log_enabled_v1',
+    false,
+  );
+  const [deviations, setDeviations] = useLocalStorage<DeviationEntry[]>(
+    'vietmaps_deviations_v1',
+    [],
+  );
   const [speedSigns, setSpeedSigns] = useState<SpeedSign[]>([]);
   const [currentSpeedLimit, setCurrentSpeedLimit] = useState<CurrentSpeedLimit | null>(null);
 
@@ -233,6 +282,7 @@ export default function App() {
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [mapPickTarget, setMapPickTarget] = useState<MapPickTarget>(null);
 
+  const [savedRoutes, setSavedRoutes] = useLocalStorage<string[]>('vietmaps_routes_v1', []);
   const [history, setHistory] = useLocalStorage<Place[]>('vietmaps_history_v1', []);
   const [favorites, setFavorites] = useLocalStorage<Place[]>('vietmaps_favorites_v1', []);
 
@@ -252,6 +302,9 @@ export default function App() {
   );
   const { toasts, addToast, removeToast } = useToast();
 
+  const rerouteAbortRef = useRef<AbortController | null>(null);
+  const rerouteLegOffsetRef = useRef<number>(0);
+  const loggedCurrentOffRouteRef = useRef<boolean>(false);
   const sheetDragStartY = useRef<number | null>(null);
   const simDistanceRef = useRef<number>(0);
   const lastRerouteAtRef = useRef<number>(0);
@@ -382,7 +435,10 @@ export default function App() {
     }
 
     const controller = new AbortController();
+    const refresh = forceRouteRefreshRef.current;
+    forceRouteRefreshRef.current = false;
     setLoadingRoute(true);
+    setRoutes([]);
     setRouteError(null);
     setActiveStep(null);
 
@@ -393,12 +449,15 @@ export default function App() {
 
     calculateRoutes(points, travelMode, controller.signal, {
       avoidHighways: travelMode === 'driving' && avoidHighways,
+      refresh,
     })
       .then((calculated) => {
         if (controller.signal.aborted) return;
+        rerouteLegOffsetRef.current = 0;
         setRoutes(calculated);
         setSelectedRouteIndex(0);
         setLoadingRoute(false);
+        setMobileSnap('half');
         if (calculated[0]) {
           triggerFitBounds(calculated[0].bounds);
         }
@@ -412,7 +471,6 @@ export default function App() {
             ? err.message
             : 'Không thể tính toán lộ trình. Vui lòng thử lại.';
         setRouteError(message);
-        addToast('error', message);
       });
 
     return () => controller.abort();
@@ -423,7 +481,6 @@ export default function App() {
     travelMode,
     avoidHighways,
     triggerFitBounds,
-    addToast,
   ]);
 
   // Expressway toll booth analysis (seed immediately, then enrich with Overpass OSM toll booths)
@@ -566,21 +623,35 @@ export default function App() {
       ? activeRoute.steps[navProgress.currentStepIndex + 1] ?? null
       : null;
 
+  const allSpeedSigns = useMemo(() => {
+    if (customCameras.length === 0) return speedSigns;
+    const filteredCustom = debouncedBounds
+      ? customCameras.filter(
+          (cam) =>
+            cam.lat >= debouncedBounds.south &&
+            cam.lat <= debouncedBounds.north &&
+            cam.lng >= debouncedBounds.west &&
+            cam.lng <= debouncedBounds.east,
+        )
+      : customCameras;
+    return filteredCustom.length > 0 ? [...speedSigns, ...filteredCustom] : speedSigns;
+  }, [speedSigns, customCameras, debouncedBounds]);
+
   // Show ONLY alerts on the active route corridor during directions/navigation (stable ref avoids marker reconciliation churn)
   const visibleSpeedSigns = useMemo(() => {
     const raw =
       isInRouteMode && activeRoute
-        ? filterSignsAlongRoute(speedSigns, activeRoute, {
+        ? filterSignsAlongRoute(allSpeedSigns, activeRoute, {
             fromCoordIndex: isNavigating ? (navProgress?.nearestCoordIndex ?? 0) : 0,
           })
-        : speedSigns;
+        : allSpeedSigns;
     const sig = raw.map((s) => s.id).join(',');
     if (sig === lastVisibleSignsRef.current.sig) {
       return lastVisibleSignsRef.current.items;
     }
     lastVisibleSignsRef.current = { sig, items: raw };
     return raw;
-  }, [isInRouteMode, activeRoute, speedSigns, isNavigating, navProgress?.nearestCoordIndex]);
+  }, [isInRouteMode, activeRoute, allSpeedSigns, isNavigating, navProgress?.nearestCoordIndex]);
 
   // Show toll booths ahead during live nav, all route tolls while browsing (stable ref)
   const visibleTollBooths = useMemo(() => {
@@ -678,12 +749,55 @@ export default function App() {
     }
   }, [isNavigating, voiceEnabled, navProgress, currentNavStep]);
 
+  // Privacy-safe off-route deviation logging (no coordinates stored)
+  useEffect(() => {
+    if (!navProgress?.isOffRoute) {
+      loggedCurrentOffRouteRef.current = false;
+      return;
+    }
+    if (
+      navigationMode !== 'gps' ||
+      !deviationLogEnabled ||
+      !activeLiveFix ||
+      (activeLiveFix.accuracy ?? 0) > 50 ||
+      loggedCurrentOffRouteRef.current
+    ) {
+      return;
+    }
+    loggedCurrentOffRouteRef.current = true;
+    const entry: DeviationEntry = {
+      time: activeLiveFix.timestamp,
+      mode: travelMode,
+      provider: activeRoute?.provider,
+      distanceMeters: Math.round(navProgress.distanceFromRoute),
+      accuracyMeters: activeLiveFix.accuracy,
+    };
+    setDeviations((prev) => [entry, ...prev].slice(0, 100));
+  }, [
+    navigationMode,
+    navProgress?.isOffRoute,
+    navProgress?.distanceFromRoute,
+    deviationLogEnabled,
+    activeLiveFix,
+    travelMode,
+    activeRoute?.provider,
+    setDeviations,
+  ]);
+
+  // Abort any in-flight reroute on unmount
+  useEffect(() => {
+    return () => {
+      rerouteAbortRef.current?.abort();
+    };
+  }, []);
+
   // Automatic off-route re-routing in live GPS mode
   useEffect(() => {
     if (
       navigationMode !== 'gps' ||
       !navProgress?.isOffRoute ||
       !activeLiveFix ||
+      (activeLiveFix.accuracy ?? 0) > 50 ||
       rerouting ||
       resolvedWaypoints.length < 2
     ) {
@@ -691,24 +805,40 @@ export default function App() {
     }
     const now = Date.now();
     if (now - lastRerouteAtRef.current < 10000) return;
+
+    const nextLegOffset = rerouteLegOffsetRef.current + (currentNavStep?.legIndex ?? 0);
+    const remaining = resolvedWaypoints.slice(nextLegOffset + 1);
+    if (remaining.length === 0) return;
+
     lastRerouteAtRef.current = now;
+    rerouteAbortRef.current?.abort();
+    const controller = new AbortController();
+    rerouteAbortRef.current = controller;
     setRerouting(true);
     addToast('info', 'Bạn đã đi lệch lộ trình — đang tính lại đường mới...');
     if (voiceEnabled) speakVietnamese('Đang tính lại lộ trình.');
 
-    const destination = resolvedWaypoints[resolvedWaypoints.length - 1].place;
     calculateRoutes(
       [
         { lat: activeLiveFix.lat, lng: activeLiveFix.lng },
-        { lat: destination.lat, lng: destination.lng },
+        ...remaining.map((w) => ({ lat: w.place.lat, lng: w.place.lng })),
       ],
       travelMode,
-      undefined,
+      controller.signal,
       { avoidHighways: travelMode === 'driving' && avoidHighways },
     )
-      .then((newRoutes) => {
-        if (newRoutes.length > 0) {
-          setRoutes(newRoutes);
+      .then((nextRoutes) => {
+        if (controller.signal.aborted) return;
+        if (travelMode === 'driving' && avoidHighways && !nextRoutes[0]?.avoidsHighway) {
+          addToast('warning', 'Chưa tìm được tuyến mới tránh cao tốc. Đang giữ lộ trình cũ.');
+          return;
+        }
+        if (nextRoutes.length > 0) {
+          if (travelMode === 'driving' && nextRoutes[0].provider === 'OSRM') {
+            addToast('warning', 'Đã chuyển sang tuyến dự phòng OSRM.');
+          }
+          rerouteLegOffsetRef.current = nextLegOffset;
+          setRoutes(nextRoutes);
           setSelectedRouteIndex(0);
           spokenKeysRef.current.clear();
           alertedCamerasRef.current.clear();
@@ -718,22 +848,46 @@ export default function App() {
         }
       })
       .catch(() => {
-        addToast('warning', 'Không thể tính lại lộ trình lúc này.');
+        if (controller.signal.aborted) return;
+        addToast('warning', 'Chưa thể tính lại đường. Đang giữ lộ trình cũ.');
       })
-      .finally(() => setRerouting(false));
+      .finally(() => {
+        if (rerouteAbortRef.current === controller) {
+          rerouteAbortRef.current = null;
+          setRerouting(false);
+        }
+      });
   }, [
     navigationMode,
     navProgress?.isOffRoute,
     activeLiveFix,
     rerouting,
     resolvedWaypoints,
+    currentNavStep?.legIndex,
     travelMode,
     avoidHighways,
     voiceEnabled,
     addToast,
   ]);
 
-  // Screen Wake Lock during navigation
+  // Warn if no Vietnamese TTS voice is installed while voice guidance is active
+  useEffect(() => {
+    if (!voiceEnabled || !isNavigating) return;
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    const timer = window.setTimeout(() => {
+      const voices = window.speechSynthesis.getVoices();
+      const hasVi = voices.some((v) => /^vi($|[-_])/i.test(v.lang));
+      if (!hasVi) {
+        addToast(
+          'warning',
+          'Chưa tìm thấy giọng tiếng Việt. Hãy xem hướng dẫn trên màn hình hoặc cài giọng Việt trên máy.',
+        );
+      }
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [voiceEnabled, isNavigating, addToast]);
+
+  // Screen Wake Lock during navigation (re-acquires when returning to foreground)
   useEffect(() => {
     if (!isNavigating) {
       if (wakeLockRef.current) {
@@ -745,15 +899,22 @@ export default function App() {
     const nav = navigator as Navigator & {
       wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
     };
-    if (nav.wakeLock) {
+    const requestWakeLock = () => {
+      if (!nav.wakeLock || document.hidden) return;
       nav.wakeLock
         .request('screen')
         .then((lock) => {
           wakeLockRef.current = lock;
         })
         .catch(() => {});
-    }
+    };
+    requestWakeLock();
+    const onVisibilityChange = () => {
+      if (!document.hidden) requestWakeLock();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       if (wakeLockRef.current) {
         void wakeLockRef.current.release().catch(() => {});
         wakeLockRef.current = null;
@@ -1059,7 +1220,7 @@ export default function App() {
   );
 
   const handleMapClick = useCallback(
-    (latlng: LatLng) => {
+    (latlng: LatLng, source: 'click' | 'hold' = 'click') => {
       setContextMenu(null);
 
       // Priority 1: Picking a waypoint on map
@@ -1093,8 +1254,12 @@ export default function App() {
         return;
       }
 
-      // Priority 3: Google Maps-style quick inspect card on left-click empty map
+      // Priority 3: Quick inspect card on long-press empty map; plain click dismisses it
       if (navigationMode === 'off') {
+        if (source !== 'hold') {
+          setQuickInspectPlace(null);
+          return;
+        }
         const temp: Place = {
           id: `quick_${latlng.lat.toFixed(6)}_${latlng.lng.toFixed(6)}`,
           name: formatCoords(latlng.lat, latlng.lng, 5),
@@ -1144,15 +1309,37 @@ export default function App() {
       });
       const url = `${window.location.origin}${window.location.pathname}${query}`;
       const ok = await copyTextToClipboard(url);
-      addToast(
-        ok ? 'success' : 'info',
-        ok
-          ? 'Đã sao chép liên kết chia sẻ địa điểm!'
-          : 'Liên kết đã được cập nhật trên thanh địa chỉ.',
-      );
+      if (ok) addToast('success', 'Đã sao chép liên kết chia sẻ địa điểm!');
+      else addToast('warning', 'Chưa thể sao chép. Hãy dùng liên kết trên thanh địa chỉ.');
     },
     [activeLayer, addToast],
   );
+
+  const currentRouteQuery = useMemo(() => {
+    if (resolvedWaypoints.length < 2) return '';
+    return buildUrlQuery({
+      directions: {
+        mode: travelMode,
+        avoidHighways: travelMode === 'driving' && avoidHighways ? true : undefined,
+        waypoints: resolvedWaypoints.map((w) => ({
+          lat: w.place.lat,
+          lng: w.place.lng,
+          name: w.place.name,
+        })),
+      },
+    });
+  }, [resolvedWaypoints, travelMode, avoidHighways]);
+
+  const isCurrentRouteSaved = Boolean(currentRouteQuery && savedRoutes.includes(currentRouteQuery));
+
+  const handleToggleSavedRoute = useCallback(() => {
+    if (!currentRouteQuery) return;
+    setSavedRoutes((prev) =>
+      prev.includes(currentRouteQuery)
+        ? prev.filter((item) => item !== currentRouteQuery)
+        : [currentRouteQuery, ...prev].slice(0, 30),
+    );
+  }, [currentRouteQuery, setSavedRoutes]);
 
   const handleShareRoute = useCallback(async () => {
     if (resolvedWaypoints.length < 2) return;
@@ -1173,24 +1360,26 @@ export default function App() {
     });
     const url = `${window.location.origin}${window.location.pathname}${query}`;
     const ok = await copyTextToClipboard(url);
-    addToast(
-      ok ? 'success' : 'info',
-      ok
-        ? 'Đã sao chép liên kết chia sẻ lộ trình!'
-        : 'Liên kết lộ trình đã được đồng bộ lên thanh địa chỉ.',
-    );
+    if (ok) addToast('success', 'Đã sao chép liên kết chia sẻ lộ trình!');
+    else addToast('warning', 'Chưa thể sao chép. Hãy dùng liên kết trên thanh địa chỉ.');
   }, [resolvedWaypoints, mapCenter, mapZoom, activeLayer, travelMode, avoidHighways, addToast]);
+
+  const handleUseBasicMap = useCallback(() => {
+    setCameraPerspective('2d');
+    setUseBasicMap(true);
+    setActiveLayer('standard');
+  }, []);
 
   const handleChangePerspective = useCallback(
     (next: CameraPerspective) => {
-      if (next !== '2d' && !webglSupported) {
-        addToast('warning', 'Trình duyệt của bạn không hỗ trợ WebGL 3D.');
+      if (next !== '2d' && !use3D) {
+        addToast('warning', 'Trình duyệt của bạn không hỗ trợ bản đồ 3D lúc này.');
         return;
       }
       requestCompassPermission();
       setCameraPerspective(next);
     },
-    [webglSupported, requestCompassPermission, addToast],
+    [use3D, requestCompassPermission, addToast],
   );
 
   const handleToggleFollowHeading = useCallback(() => {
@@ -1209,6 +1398,8 @@ export default function App() {
     (mode: 'gps' | 'simulate') => {
       if (!activeRoute) return;
       requestCompassPermission();
+      rerouteLegOffsetRef.current = 0;
+      loggedCurrentOffRouteRef.current = false;
       spokenKeysRef.current.clear();
       alertedCamerasRef.current.clear();
       alertedTollsRef.current.clear();
@@ -1220,23 +1411,26 @@ export default function App() {
       setMeasurePoints([]);
       setAutoFollow(true);
       setFollowHeading(true);
-      if (webglSupported && cameraPerspective === '2d') {
+      if (use3D && cameraPerspective === '2d') {
         setCameraPerspective('3d-third');
       }
       setNavigationMode(mode);
       if (mode === 'gps') {
-        addToast('success', 'Đã bật định vị tuyến đường 3D liên tục.');
+        addToast('success', 'Đã bật định vị tuyến đường liên tục.');
       } else {
-        addToast('info', 'Đang chạy mô phỏng 3D. Bạn có thể đổi tốc độ 1x/2x/3x và góc nhìn 2D/Góc 3/Góc 1.');
+        addToast('info', 'Đang chạy mô phỏng. Bạn có thể đổi tốc độ 1x/2x/3x và góc nhìn trong mục Lớp bản đồ.');
       }
       if (voiceEnabled && activeRoute.steps[0]) {
         speakVietnamese(`Bắt đầu dẫn đường. ${activeRoute.steps[0].instruction}`);
       }
     },
-    [activeRoute, requestCompassPermission, webglSupported, cameraPerspective, voiceEnabled, addToast],
+    [activeRoute, requestCompassPermission, use3D, cameraPerspective, voiceEnabled, addToast],
   );
 
   const handleExitNavigation = useCallback(() => {
+    rerouteAbortRef.current?.abort();
+    rerouteLegOffsetRef.current = 0;
+    loggedCurrentOffRouteRef.current = false;
     setNavigationMode('off');
     setSimulatedFix(null);
     setRerouting(false);
@@ -1346,7 +1540,11 @@ export default function App() {
   const hasOpenPanel = !isNavigating && sidebarView !== 'search';
   const isSidebarCollapsed = hasOpenPanel && sidebarCollapsed;
   const mobileSheetHeightClass =
-    mobileSnap === 'full' ? 'h-[82dvh]' : mobileSnap === 'half' ? 'h-[48dvh]' : 'h-[124px]';
+    mobileSnap === 'full'
+      ? 'h-[84dvh]'
+      : mobileSnap === 'half'
+        ? 'h-[min(65dvh,max(390px,50dvh))]'
+        : 'h-[106px]';
 
   const panelSurfaceClass = isDark
     ? 'bg-slate-900/95 border-slate-700/80 text-slate-100'
@@ -1383,6 +1581,9 @@ export default function App() {
           mapCenter={mapCenter}
           onSelectPlace={handleSelectPlace}
           onDirectionsTo={(place) => openDirectionsWithPoint('destination', place)}
+          onRefresh={() => {
+            if (activeCategory) void handleSelectCategory(activeCategory);
+          }}
           onClose={() => {
             setActiveCategory(null);
             setCategoryPlaces([]);
@@ -1451,8 +1652,13 @@ export default function App() {
           onSelectStep={handleSelectStep}
           onStartNavigation={() => handleStartNavigation('gps')}
           onStartSimulation={() => handleStartNavigation('simulate')}
+          routeSaved={isCurrentRouteSaved}
+          onToggleSavedRoute={handleToggleSavedRoute}
           onShareRoute={handleShareRoute}
-          onRetryRoute={() => setRouteRetryToken((n) => n + 1)}
+          onRetryRoute={() => {
+            forceRouteRefreshRef.current = true;
+            setRouteRetryToken((n) => n + 1);
+          }}
           onNotifyError={(msg) => addToast('error', msg)}
           isDark={isDark}
         />
@@ -1462,6 +1668,19 @@ export default function App() {
     if (sidebarView === 'saved') {
       return (
         <SavedPlacesPanel
+          travelData={{
+            cameraCount: customCameras.length,
+            onCameras: (cams) => {
+              setCustomCameras(cams);
+              if (cams.length) setShowSpeedSigns(true);
+            },
+            logEnabled: deviationLogEnabled,
+            onLogEnabled: setDeviationLogEnabled,
+            deviations,
+            onClearLog: () => setDeviations([]),
+          }}
+          savedRoutes={savedRoutes}
+          onRemoveRoute={(q) => setSavedRoutes((prev) => prev.filter((item) => item !== q))}
           favorites={favorites}
           history={history}
           onSelectPlace={handleSelectPlace}
@@ -1539,89 +1758,132 @@ export default function App() {
     />
   );
 
+  const layerSwitcherNode = (
+    <LayerSwitcher
+      navigating={isNavigating}
+      perspective={use3D ? cameraPerspective : undefined}
+      onChangePerspective={handleChangePerspective}
+      activeLayer={activeLayer}
+      showSatelliteLabels={showSatelliteLabels}
+      showSpeedSigns={showSpeedSigns}
+      onRestore3D={useBasicMap && webglSupported ? () => setUseBasicMap(false) : undefined}
+      onChangeLayer={setActiveLayer}
+      onToggleSatelliteLabels={() => setShowSatelliteLabels((v) => !v)}
+      onToggleSpeedSigns={() => setShowSpeedSigns((v) => !v)}
+    />
+  );
+
   return (
-    <main className="relative w-screen h-dvh overflow-hidden select-none">
+    <main
+      data-theme={isDark ? 'dark' : 'light'}
+      data-panel={hasOpenPanel && !isSidebarCollapsed ? mobileSnap : 'closed'}
+      data-navigating={isNavigating}
+      className="relative w-screen h-dvh overflow-hidden select-none"
+    >
       <h1 className="sr-only">Bản Đồ Việt — Ứng dụng bản đồ tương tác và dẫn đường trực tiếp</h1>
 
-      {webglSupported ? (
-        <Suspense fallback={leafletFallback}>
-          <MapView3D
-            perspective={cameraPerspective}
-            initialCenter={mapCenter}
-            initialZoom={mapZoom}
-            activeLayer={activeLayer}
-            showSatelliteLabels={showSatelliteLabels}
-            showSpeedSigns={showSpeedSigns}
-            showSpeedHud={showSpeedHud}
-            travelMode={travelMode}
-            selectedPlace={selectedPlace}
-            quickInspectPlace={quickInspectPlace}
-            categoryPlaces={categoryPlaces}
-            categoryColor={activeCategory?.color ?? '#2563eb'}
-            waypoints={waypoints}
-            routes={routes}
-            selectedRouteIndex={selectedRouteIndex}
-            activeStep={activeStep}
-            userLocation={displayUserLocation}
-            userAccuracy={userAccuracy}
-            liveFix={activeLiveFix}
-            deviceHeading={deviceHeading}
-            followHeading={followHeading}
-            navigationMode={navigationMode}
-            navProgress={navProgress}
-            autoFollow={autoFollow}
-            speedSigns={visibleSpeedSigns}
-            tollBooths={visibleTollBooths}
-            measurePoints={measurePoints}
-            locatingGps={locatingGps}
-            flyTarget={flyTarget}
-            fitBoundsTarget={fitBoundsTarget}
-            sidebarOpen={hasOpenPanel && !isSidebarCollapsed}
-            mapPickTarget={mapPickTarget}
-            onMapMoveEnd={handleMapMoveEnd}
-            onContextMenu={setContextMenu}
-            onMapClick={handleMapClick}
-            onSelectRoute={handleSelectRoute}
-            onSelectCategoryPlace={handleSelectPlace}
-            onDragWaypoint={handleDragWaypoint}
-            onLocateMe={handleLocateMe}
-            onToggleSpeedHud={handleToggleSpeedHud}
-            onToggleFollowHeading={handleToggleFollowHeading}
-            onUserManualPan={handleUserManualPan}
-            onRecenter={handleRecenter}
-            onCancelMapPick={handleCancelMapPick}
-          />
-        </Suspense>
+      {use3D ? (
+        <MapErrorBoundary onFailure={handleUseBasicMap}>
+          <Suspense
+            fallback={
+              <div
+                className="grid h-full place-items-center bg-slate-100 text-sm text-slate-600 dark:bg-slate-900 dark:text-slate-200"
+                role="status"
+              >
+                Đang tải bản đồ…
+              </div>
+            }
+          >
+            <MapView3D
+              perspective={cameraPerspective}
+              initialCenter={mapCenter}
+              initialZoom={mapZoom}
+              activeLayer={activeLayer}
+              showSatelliteLabels={showSatelliteLabels}
+              showSpeedSigns={showSpeedSigns}
+              showSpeedHud={showSpeedHud}
+              travelMode={travelMode}
+              selectedPlace={selectedPlace}
+              quickInspectPlace={quickInspectPlace}
+              categoryPlaces={categoryPlaces}
+              categoryColor={activeCategory?.color ?? '#2563eb'}
+              waypoints={waypoints}
+              routes={routes}
+              selectedRouteIndex={selectedRouteIndex}
+              activeStep={activeStep}
+              userLocation={displayUserLocation}
+              userAccuracy={userAccuracy}
+              liveFix={activeLiveFix}
+              deviceHeading={deviceHeading}
+              followHeading={followHeading}
+              navigationMode={navigationMode}
+              navProgress={navProgress}
+              autoFollow={autoFollow}
+              speedSigns={visibleSpeedSigns}
+              tollBooths={visibleTollBooths}
+              measurePoints={measurePoints}
+              locatingGps={locatingGps}
+              flyTarget={flyTarget}
+              fitBoundsTarget={fitBoundsTarget}
+              sidebarOpen={hasOpenPanel && !isSidebarCollapsed}
+              mapPickTarget={mapPickTarget}
+              onUseBasicMap={handleUseBasicMap}
+              onMapMoveEnd={handleMapMoveEnd}
+              onContextMenu={setContextMenu}
+              onMapClick={handleMapClick}
+              onSelectRoute={handleSelectRoute}
+              onSelectCategoryPlace={handleSelectPlace}
+              onDragWaypoint={handleDragWaypoint}
+              onLocateMe={handleLocateMe}
+              onToggleSpeedHud={handleToggleSpeedHud}
+              onToggleFollowHeading={handleToggleFollowHeading}
+              onUserManualPan={handleUserManualPan}
+              onRecenter={handleRecenter}
+              onCancelMapPick={handleCancelMapPick}
+            />
+          </Suspense>
+        </MapErrorBoundary>
       ) : (
         leafletFallback
       )}
 
-      {/* Layer Switcher (hidden during full live nav on mobile to keep top banner clean) */}
-      <div className={isNavigating ? 'hidden md:block' : ''}>
-        <LayerSwitcher
-          activeLayer={activeLayer}
-          showSatelliteLabels={showSatelliteLabels}
-          showSpeedSigns={showSpeedSigns}
-          onChangeLayer={setActiveLayer}
-          onToggleSatelliteLabels={() => setShowSatelliteLabels((v) => !v)}
-          onToggleSpeedSigns={() => setShowSpeedSigns((v) => !v)}
-        />
-      </div>
-
-      {/* 2D / 3D-3 / 3D-1 Camera Perspective Switcher */}
-      {!isNavigating && webglSupported && (
-        <div className="fixed top-[118px] md:top-[74px] right-3 md:right-4 z-[1045]">
-          <CameraPerspectiveSwitcher
-            value={cameraPerspective}
-            onChange={handleChangePerspective}
-            isDark={isDark}
-          />
+      {!isNavigating && (
+        <div
+          className={`map-credits fixed bottom-1.5 left-2 z-[900] max-w-[75vw] truncate rounded-md px-1.5 py-0.5 text-[10px] leading-tight pointer-events-auto ${
+            isDark
+              ? 'bg-slate-950/75 text-slate-300'
+              : 'bg-white/80 text-slate-600'
+          }`}
+        >
+          {activeLayer !== 'standard' && 'Esri · '}
+          {use3D && (
+            <>
+              <a
+                href="https://openfreemap.org/"
+                target="_blank"
+                rel="noreferrer"
+              >
+                OpenFreeMap
+              </a>
+              {' · '}
+            </>
+          )}
+          <a
+            href="https://www.openstreetmap.org/copyright"
+            target="_blank"
+            rel="noreferrer"
+          >
+            © OpenStreetMap
+          </a>
         </div>
       )}
 
+      {/* Layer Switcher (embeds 2D/3D camera perspective controls; moves into LiveNavigationHud during nav) */}
+      {!isNavigating && layerSwitcherNode}
+
       {/* Desktop Top Category Pills */}
-      {!isNavigating && sidebarView !== 'directions' && (
-        <div className="hidden md:block fixed top-5 left-[428px] right-20 z-[1045] pointer-events-auto">
+      {!isNavigating && !isMobileViewport && sidebarView !== 'directions' && (
+        <div className="hidden md:block fixed top-[18px] left-[432px] right-[82px] z-[1045] pointer-events-auto">
           <CategoryBar
             activeCategory={activeCategory?.id ?? null}
             loading={loadingCategory}
@@ -1632,7 +1894,7 @@ export default function App() {
       )}
 
       {/* Desktop Left Floating Search & Collapsible Sidebar */}
-      {!isNavigating && (
+      {!isNavigating && !isMobileViewport && (
         <div className="hidden md:flex fixed top-4 left-4 z-[1060] items-start pointer-events-none">
           <div
             className={`flex flex-col gap-2.5 w-[400px] max-h-[calc(100dvh-2rem)] transition-all duration-300 ease-out ${
@@ -1708,8 +1970,8 @@ export default function App() {
       )}
 
       {/* Mobile Top Search Bar + Category Pills */}
-      {!isNavigating && (
-        <div className="md:hidden fixed top-3 left-3 right-16 z-[1060] space-y-2">
+      {!isNavigating && isMobileViewport && sidebarView !== 'directions' && (
+        <div className="mobile-search md:hidden fixed top-3 left-3 right-[70px] z-[1060] space-y-2">
           <SearchBar
             query={searchQuery}
             onQueryChange={setSearchQuery}
@@ -1737,21 +1999,19 @@ export default function App() {
             isDark={isDark}
             compact
           />
-          {sidebarView !== 'directions' && (
-            <CategoryBar
-              activeCategory={activeCategory?.id ?? null}
-              loading={loadingCategory}
-              onSelectCategory={handleSelectCategory}
-              isDark={isDark}
-            />
-          )}
+          <CategoryBar
+            activeCategory={activeCategory?.id ?? null}
+            loading={loadingCategory}
+            onSelectCategory={handleSelectCategory}
+            isDark={isDark}
+          />
         </div>
       )}
 
       {/* Mobile Bottom Sheet */}
-      {hasOpenPanel && (
+      {hasOpenPanel && isMobileViewport && (
         <section
-          className={`md:hidden fixed inset-x-0 bottom-0 z-[1080] rounded-t-3xl border-t shadow-2xl backdrop-blur-md flex flex-col transition-[height] duration-300 ease-out ${mobileSheetHeightClass} ${panelSurfaceClass}`}
+          className={`mobile-sheet md:hidden fixed inset-x-0 bottom-0 z-[1080] rounded-t-3xl border-t shadow-2xl backdrop-blur-md flex flex-col transition-[height] duration-300 ease-out ${mobileSheetHeightClass} ${panelSurfaceClass}`}
           aria-label="Bảng thông tin di động"
         >
           <div
@@ -1799,6 +2059,7 @@ export default function App() {
       {/* Live Navigation Turn-by-Turn Overlay */}
       {isNavigating && (
         <LiveNavigationHud
+          notice={toasts.at(-1)?.message}
           currentStep={currentNavStep}
           nextStep={nextNavStep}
           progress={navProgress}
@@ -1807,8 +2068,7 @@ export default function App() {
           voiceEnabled={voiceEnabled}
           isSimulated={navigationMode === 'simulate'}
           simSpeedMultiplier={simSpeedMultiplier}
-          cameraPerspective={cameraPerspective}
-          onChangePerspective={handleChangePerspective}
+          layerSwitcher={layerSwitcherNode}
           onToggleVoice={handleToggleVoice}
           onRecenter={handleRecenter}
           onCycleSimSpeed={handleCycleSimSpeed}
@@ -1831,13 +2091,14 @@ export default function App() {
         />
       )}
 
-      {/* Left-click Quick Inspect Card */}
+      {/* Long-press Quick Inspect Card */}
       {!isNavigating && measurePoints.length === 0 && quickInspectPlace && (
         <QuickInspectCard
           place={quickInspectPlace}
           loading={loadingQuickInspect}
           onDirectionsTo={(place) => openDirectionsWithPoint('destination', place)}
           onViewDetail={handleSelectPlace}
+          onMore={(x, y) => setContextMenu({ x, y, latlng: quickInspectPlace })}
           onClose={() => setQuickInspectPlace(null)}
           isDark={isDark}
         />
@@ -1865,8 +2126,8 @@ export default function App() {
         isDark={isDark}
       />
 
-      {/* Toast Notifications */}
-      <ToastContainer toasts={toasts} onDismiss={removeToast} isDark={isDark} />
+      {/* Toast Notifications (shown inside LiveNavigationHud banner during active nav) */}
+      {!isNavigating && <ToastContainer toasts={toasts} onDismiss={removeToast} isDark={isDark} />}
     </main>
   );
 }

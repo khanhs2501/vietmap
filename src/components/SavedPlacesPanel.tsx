@@ -1,8 +1,22 @@
 import { useState } from 'react';
-import { Star, Clock, Trash2, X, MapPin } from 'lucide-react';
-import type { Place } from '../types/map';
+import { Star, Clock, Trash2, X, MapPin, Route, Database, Upload, Download } from 'lucide-react';
+import type { DeviationEntry, Place, SpeedSign } from '../types/map';
+import { parseCustomCameraGeoJson } from '../utils/customCameras';
+import { buildUrlQuery, parseUrlState } from '../utils/urlSync';
+
+interface TravelDataProps {
+  cameraCount: number;
+  onCameras: (cameras: SpeedSign[]) => void;
+  logEnabled: boolean;
+  onLogEnabled: (enabled: boolean) => void;
+  deviations: DeviationEntry[];
+  onClearLog: () => void;
+}
 
 interface SavedPlacesPanelProps {
+  travelData: TravelDataProps;
+  savedRoutes: string[];
+  onRemoveRoute: (query: string) => void;
   favorites: Place[];
   history: Place[];
   onSelectPlace: (place: Place) => void;
@@ -13,7 +27,124 @@ interface SavedPlacesPanelProps {
   isDark?: boolean;
 }
 
+function TravelDataTab({
+  cameraCount,
+  onCameras,
+  logEnabled,
+  onLogEnabled,
+  deviations,
+  onClearLog,
+}: TravelDataProps) {
+  const [errorMsg, setErrorMsg] = useState('');
+
+  async function handleFileChange(file: File) {
+    try {
+      if (file.size > 2_000_000) {
+        throw new Error('Tệp vượt quá 2 MB.');
+      }
+      onCameras(parseCustomCameraGeoJson(await file.text()));
+      setErrorMsg('');
+    } catch (err) {
+      setErrorMsg(
+        err instanceof SyntaxError
+          ? 'Tệp GeoJSON không hợp lệ.'
+          : err instanceof Error
+            ? err.message
+            : String(err),
+      );
+    }
+  }
+
+  return (
+    <div className="px-4 pb-4 text-sm leading-relaxed">
+      <div className="py-3 border-b border-slate-400/25">
+        <h3 className="font-bold">Camera cá nhân ({cameraCount})</h3>
+        <p className="text-xs leading-relaxed mt-1 opacity-80">
+          Nhập tệp GeoJSON gồm các điểm camera. Trường maxspeed cho biết tốc độ theo km/h. Tệp mới
+          thay danh sách trên máy.
+        </p>
+        <div className="flex gap-2 mt-3">
+          <label className="relative flex items-center gap-2 py-2.5 px-3 rounded-xl text-xs font-semibold text-white bg-blue-600 focus-within:ring-2">
+            <Upload size={16} /> Nhập GeoJSON
+            <input
+              type="file"
+              accept=".geojson,.json"
+              className="absolute inset-0 w-full opacity-0 cursor-pointer"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) void handleFileChange(file);
+                e.target.value = '';
+              }}
+            />
+          </label>
+          {cameraCount > 0 && (
+            <button
+              type="button"
+              className="px-3 text-rose-600 dark:text-rose-300"
+              onClick={() => onCameras([])}
+            >
+              Xóa danh sách
+            </button>
+          )}
+        </div>
+        {errorMsg && (
+          <p role="alert" className="mt-2 text-rose-600 dark:text-rose-300">
+            {errorMsg}
+          </p>
+        )}
+      </div>
+
+      <div className="pt-3">
+        <label className="flex items-center justify-between min-h-11 font-bold">
+          Ghi nhật ký lệch tuyến
+          <input
+            type="checkbox"
+            checked={logEnabled}
+            className="size-5 accent-blue-600"
+            onChange={(e) => onLogEnabled(e.target.checked)}
+          />
+        </label>
+        <p className="text-xs leading-relaxed opacity-80">
+          Lưu tối đa 100 lần lệch tuyến khi dùng GPS trên máy này, gồm thời gian, phương tiện,
+          nguồn tuyến, độ lệch và sai số GPS. Tọa độ được loại bỏ.
+        </p>
+        {deviations.length > 0 && (
+          <div className="flex items-center justify-between mt-2">
+            <a
+              className="flex gap-2 items-center font-semibold text-blue-600 dark:text-blue-300 py-3"
+              download="nhat-ky-lech-tuyen.json"
+              href={`data:application/json;charset=utf-8,${encodeURIComponent(
+                JSON.stringify(deviations, null, 2),
+              )}`}
+            >
+              <Download size={16} /> Xuất {deviations.length} lần
+            </a>
+            <button
+              type="button"
+              onClick={onClearLog}
+              aria-label="Xóa nhật ký lệch tuyến"
+              className="p-3 text-rose-500"
+            >
+              <Trash2 size={17} />
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+const MODE_LABELS: Record<string, string> = {
+  driving: 'Ô tô',
+  motorcycle: 'Xe máy',
+  cycling: 'Xe đạp',
+  walking: 'Đi bộ',
+};
+
 export default function SavedPlacesPanel({
+  travelData,
+  savedRoutes,
+  onRemoveRoute,
   favorites,
   history,
   onSelectPlace,
@@ -23,8 +154,15 @@ export default function SavedPlacesPanel({
   onClose,
   isDark = false,
 }: SavedPlacesPanelProps) {
-  const [tab, setTab] = useState<'favorites' | 'history'>('favorites');
+  const [tab, setTab] = useState<'favorites' | 'history' | 'routes' | 'data'>('favorites');
   const list = tab === 'favorites' ? favorites : history;
+
+  const tabs: Array<{ id: typeof tab; label: string; icon: typeof Star }> = [
+    { id: 'favorites', label: 'Địa điểm', icon: Star },
+    { id: 'history', label: 'Gần đây', icon: Clock },
+    { id: 'routes', label: 'Lộ trình', icon: Route },
+    { id: 'data', label: 'Dữ liệu', icon: Database },
+  ];
 
   return (
     <div className="flex flex-col h-full">
@@ -34,7 +172,7 @@ export default function SavedPlacesPanel({
         }`}
       >
         <h2 className={`text-base font-bold ${isDark ? 'text-slate-100' : 'text-slate-900'}`}>
-          Địa điểm của bạn
+          Thư viện của bạn
         </h2>
         <button
           type="button"
@@ -51,42 +189,23 @@ export default function SavedPlacesPanel({
       </div>
 
       <div
-        className={`grid grid-cols-2 p-1.5 mx-4 mt-3 rounded-xl ${
-          isDark ? 'bg-slate-800/80' : 'bg-slate-100'
+        className={`grid grid-cols-4 p-1 mx-2 mt-2 rounded-xl ${
+          isDark ? 'bg-slate-800' : 'bg-slate-100'
         }`}
       >
-        <button
-          type="button"
-          onClick={() => setTab('favorites')}
-          className={`flex items-center justify-center gap-1.5 py-2 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
-            tab === 'favorites'
-              ? isDark
-                ? 'bg-slate-900 text-amber-400 shadow-sm'
-                : 'bg-white text-amber-600 shadow-sm'
-              : isDark
-                ? 'text-slate-400 hover:text-slate-200'
-                : 'text-slate-500 hover:text-slate-800'
-          }`}
-        >
-          <Star className="w-3.5 h-3.5" />
-          Đã lưu ({favorites.length})
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab('history')}
-          className={`flex items-center justify-center gap-1.5 py-2 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
-            tab === 'history'
-              ? isDark
-                ? 'bg-slate-900 text-blue-400 shadow-sm'
-                : 'bg-white text-blue-600 shadow-sm'
-              : isDark
-                ? 'text-slate-400 hover:text-slate-200'
-                : 'text-slate-500 hover:text-slate-800'
-          }`}
-        >
-          <Clock className="w-3.5 h-3.5" />
-          Gần đây ({history.length})
-        </button>
+        {tabs.map(({ id, label, icon: Icon }) => (
+          <button
+            key={id}
+            type="button"
+            aria-pressed={tab === id}
+            onClick={() => setTab(id)}
+            className={`flex flex-col items-center justify-center gap-1 py-2 rounded-lg text-xs font-semibold ${
+              tab === id ? 'bg-blue-600 text-white' : ''
+            }`}
+          >
+            <Icon size={16} /> {label}
+          </button>
+        ))}
       </div>
 
       {tab === 'history' && history.length > 0 && (
@@ -102,7 +221,48 @@ export default function SavedPlacesPanel({
       )}
 
       <div className="flex-1 overflow-y-auto map-scroll py-2">
-        {list.length === 0 ? (
+        {tab === 'data' ? (
+          <TravelDataTab {...travelData} />
+        ) : tab === 'routes' ? (
+          <div className="px-4">
+            {savedRoutes.length === 0 && (
+              <p className="py-8 text-sm text-center">
+                Nhấn “Lưu tuyến” khi xem chỉ đường để mở lại tại đây.
+              </p>
+            )}
+            {savedRoutes.map((routeQuery) => {
+              const directions = parseUrlState(routeQuery).directions;
+              if (!directions) return null;
+              const { waypoints, mode, avoidHighways } = directions;
+              const label = `${waypoints[0].name} → ${waypoints[waypoints.length - 1].name}`;
+              return (
+                <div
+                  key={routeQuery}
+                  className="flex items-center gap-2 py-3 border-b border-slate-400/20"
+                >
+                  <a
+                    className="flex-1 min-w-0 text-sm font-semibold hover:text-blue-600"
+                    href={buildUrlQuery({ directions })}
+                  >
+                    <p className="break-words">{label}</p>
+                    <p className="mt-1 text-xs font-normal opacity-75">
+                      {MODE_LABELS[mode] ?? mode} · {waypoints.length} điểm
+                      {avoidHighways ? ' · Tránh cao tốc' : ''}
+                    </p>
+                  </a>
+                  <button
+                    type="button"
+                    className="p-3 text-slate-400 hover:text-rose-500"
+                    aria-label={`Xóa lộ trình ${label}`}
+                    onClick={() => onRemoveRoute(routeQuery)}
+                  >
+                    <Trash2 size={16} />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        ) : list.length === 0 ? (
           <div className="px-6 py-10 text-center">
             <div
               className={`w-11 h-11 rounded-full mx-auto mb-3 flex items-center justify-center ${

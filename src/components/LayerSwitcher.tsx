@@ -1,11 +1,16 @@
 import { useState, useRef, useEffect } from 'react';
 import { Check, Layers, Gauge } from 'lucide-react';
-import type { TileLayerId } from '../types/map';
+import type { CameraPerspective, TileLayerId } from '../types/map';
+import CameraPerspectiveSwitcher from './CameraPerspectiveSwitcher';
 
 interface LayerSwitcherProps {
+  navigating?: boolean;
+  perspective?: CameraPerspective;
+  onChangePerspective?: (next: CameraPerspective) => void;
   activeLayer: TileLayerId;
   showSatelliteLabels: boolean;
   showSpeedSigns: boolean;
+  onRestore3D?: () => void;
   onChangeLayer: (layer: TileLayerId) => void;
   onToggleSatelliteLabels: () => void;
   onToggleSpeedSigns: () => void;
@@ -75,9 +80,13 @@ function LayerPreview({ id, compact = false }: { id: TileLayerId; compact?: bool
 }
 
 export default function LayerSwitcher({
+  navigating = false,
+  perspective,
+  onChangePerspective,
   activeLayer,
   showSatelliteLabels,
   showSpeedSigns,
+  onRestore3D,
   onChangeLayer,
   onToggleSatelliteLabels,
   onToggleSpeedSigns,
@@ -105,13 +114,17 @@ export default function LayerSwitcher({
   }, [open]);
 
   return (
-    <div ref={containerRef} className="fixed top-4 right-4 z-[1050] flex flex-col items-end gap-2">
-      {/* Tactile Google Maps style miniature map toggle button */}
+    <div
+      ref={containerRef}
+      className={`flex flex-col items-end gap-2 ${
+        navigating ? 'relative self-end' : 'fixed top-3 right-3 md:top-4 md:right-4 z-[1105]'
+      }`}
+    >
       <button
         id="layer-switcher-toggle"
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className={`relative w-[50px] h-[50px] rounded-xl overflow-hidden shadow-lg border-2 transition-all cursor-pointer group ${
+        className={`relative ${navigating ? 'size-10' : 'w-[50px] h-[54px]'} rounded-xl overflow-hidden shadow-lg border-2 transition-all cursor-pointer group ${
           open
             ? 'border-blue-500 ring-2 ring-blue-500/25'
             : isDark
@@ -122,18 +135,28 @@ export default function LayerSwitcher({
         aria-label="Chuyển đổi lớp bản đồ"
         title="Chuyển đổi lớp bản đồ"
       >
-        <LayerPreview id={activeLayer} compact />
-        <div className="absolute inset-0 bg-slate-950/28 group-hover:bg-slate-950/15 transition-colors flex flex-col items-center justify-end pb-1">
-          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-slate-950/70 text-white text-[9px] font-bold leading-none backdrop-blur-xs">
-            <Layers className="w-2.5 h-2.5" />
-            Lớp
+        {navigating ? (
+          <span className="grid place-items-center size-full bg-slate-900 text-white">
+            <Layers size={19} />
           </span>
-        </div>
+        ) : (
+          <>
+            <LayerPreview id={activeLayer} compact />
+            <div className="absolute inset-0 bg-slate-950/28 group-hover:bg-slate-950/15 transition-colors flex flex-col items-center justify-end pb-1">
+              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-slate-950/70 text-white text-[9px] font-bold leading-none backdrop-blur-xs">
+                <Layers className="w-2.5 h-2.5" />
+                Lớp
+              </span>
+            </div>
+          </>
+        )}
       </button>
 
       {open && (
         <div
-          className={`p-3 rounded-2xl shadow-2xl border backdrop-blur-md w-72 animate-slide-down ${
+          className={`p-3 rounded-2xl shadow-2xl border backdrop-blur-md w-[min(20rem,calc(100vw-1.5rem))] ${
+            navigating ? 'absolute top-12 max-h-[45dvh]' : 'max-h-[calc(100dvh-6rem)]'
+          } overflow-y-auto animate-slide-down ${
             isDark
               ? 'bg-slate-900/95 border-slate-700/80 text-slate-100'
               : 'bg-white/98 border-slate-200/90 text-slate-800'
@@ -148,6 +171,20 @@ export default function LayerSwitcher({
           >
             Loại bản đồ
           </p>
+
+          {onRestore3D && (
+            <button
+              type="button"
+              className="mb-2 w-full rounded-lg bg-blue-600 py-2.5 text-white text-xs font-semibold"
+              onClick={() => {
+                setOpen(false);
+                onRestore3D();
+              }}
+            >
+              Thử lại bản đồ 3D
+            </button>
+          )}
+
           <div className="grid grid-cols-3 gap-2">
             {LAYER_OPTIONS.map((layer) => {
               const selected = layer.id === activeLayer;
@@ -166,8 +203,7 @@ export default function LayerSwitcher({
                         ? 'border-transparent hover:bg-slate-800'
                         : 'border-transparent hover:bg-slate-100'
                   }`}
-                  role="menuitemradio"
-                  aria-checked={selected}
+                  aria-pressed={selected}
                 >
                   <LayerPreview id={layer.id} />
                   {selected && (
@@ -195,6 +231,22 @@ export default function LayerSwitcher({
               );
             })}
           </div>
+
+          {perspective && onChangePerspective && (
+            <div className="mt-3 pt-3 border-t border-slate-400/25">
+              <p className="text-[11px] font-semibold uppercase tracking-wide px-0.5 mb-2 opacity-75">
+                Góc nhìn
+              </p>
+              <CameraPerspectiveSwitcher
+                value={perspective}
+                isDark={isDark}
+                onChange={(next) => {
+                  onChangePerspective(next);
+                  setOpen(false);
+                }}
+              />
+            </div>
+          )}
 
           <div
             className={`mt-3 pt-2.5 border-t space-y-2 ${

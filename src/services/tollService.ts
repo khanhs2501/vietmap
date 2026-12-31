@@ -1,5 +1,6 @@
 import type { LatLng, RouteOption, RouteTollBooth } from '../types/map';
 import { haversineDistance } from '../utils/formatters';
+import { queryOverpass } from './overpassClient';
 
 interface ExpresswayTariff {
   id: string;
@@ -25,15 +26,13 @@ export interface OsmTollElement {
   charge?: string;
 }
 
-interface OverpassTollResponse {
-  elements?: Array<{
-    type: 'node' | 'way';
-    id: number;
-    lat?: number;
-    lon?: number;
-    center?: { lat: number; lon: number };
-    tags?: Record<string, string>;
-  }>;
+interface OverpassTollRaw {
+  type: 'node' | 'way';
+  id: number;
+  lat?: number;
+  lon?: number;
+  center?: { lat: number; lon: number };
+  tags?: Record<string, string>;
 }
 
 // Verified 2025-2026 Group 1 (xe dưới 12 chỗ, xe tải < 2 tấn) published VEC/VIDIFI/BOT reference rates
@@ -150,12 +149,7 @@ const CURATED_VN_TOLL_PLAZAS: CuratedTollPlaza[] = [
   { id: 'plaza_dinh_an', expresswayId: 'ct20_lk_pr', name: 'Trạm thu phí Định An', lat: 11.7734, lng: 108.4148 },
 ];
 
-const OVERPASS_ENDPOINTS = [
-  'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
-  'https://overpass-api.de/api/interpreter',
-];
-
-const tollCache = new Map<string, RouteTollBooth[]>();
+const tollCache = new Map<string, OsmTollElement[]>();
 const MAX_TOLL_CACHE = 40;
 
 export function formatVnd(amount: number): string {
@@ -455,34 +449,11 @@ export function analyzeRouteTolls(
   return results.sort((a, b) => a.routeDistanceMeters - b.routeDistanceMeters);
 }
 
-function linkTollTimeout(timeoutMs: number, externalSignal?: AbortSignal) {
-  const controller = new AbortController();
-  const timer = globalThis.setTimeout(() => {
-    controller.abort(new DOMException('Timeout', 'TimeoutError'));
-  }, timeoutMs);
-  const onAbort = () => controller.abort(externalSignal?.reason);
-  if (externalSignal) {
-    if (externalSignal.aborted) controller.abort(externalSignal.reason);
-    else externalSignal.addEventListener('abort', onAbort, { once: true });
-  }
-  return {
-    signal: controller.signal,
-    cleanup: () => {
-      globalThis.clearTimeout(timer);
-      if (externalSignal) externalSignal.removeEventListener('abort', onAbort);
-    },
-  };
-}
-
 export async function fetchRouteTolls(
   route: RouteOption,
   externalSignal?: AbortSignal,
 ): Promise<RouteTollBooth[]> {
   const [[minLat, minLng], [maxLat, maxLng]] = route.bounds;
-  const cacheKey = `${route.id}|${minLat.toFixed(3)},${minLng.toFixed(3)}|${maxLat.toFixed(3)},${maxLng.toFixed(3)}|${Math.round(route.distance / 100)}`;
-  const cached = tollCache.get(cacheKey);
-  if (cached) return cached;
-
   const baseTolls = analyzeRouteTolls(route);
   const spanLat = maxLat - minLat;
   const spanLng = maxLng - minLng;
@@ -493,47 +464,32 @@ export async function fetchRouteTolls(
   }
 
   const bbox = `${(minLat - 0.006).toFixed(4)},${(minLng - 0.006).toFixed(4)},${(maxLat + 0.006).toFixed(4)},${(maxLng + 0.006).toFixed(4)}`;
-  const query = `[out:json][timeout:6];(node["barrier"="toll_booth"](${bbox});way["barrier"="toll_booth"](${bbox}););out center tags 60;`;
+  const cached = tollCache.get(bbox);
+  if (cached) return analyzeRouteTolls(route, cached);
 
-  for (const endpoint of OVERPASS_ENDPOINTS) {
-    const { signal, cleanup } = linkTollTimeout(6000, externalSignal);
-    try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-        body: `data=${encodeURIComponent(query)}`,
-        signal,
-      });
-      if (!res.ok) continue;
+  const query = `[out:json][timeout:6];(node["barrier"="toll_booth"](${bbox});way["barrier"="toll_booth"](${bbox}););out body center 60;`;
+  const elements = await queryOverpass<OverpassTollRaw>(query, 6000, externalSignal);
+  if (!elements) return baseTolls;
 
-      const data = (await res.json()) as OverpassTollResponse;
-      const osmItems: OsmTollElement[] = [];
-      for (const el of data.elements ?? []) {
-        const lat = el.type === 'node' ? el.lat : el.center?.lat;
-        const lng = el.type === 'node' ? el.lon : el.center?.lon;
-        if (lat === undefined || lng === undefined) continue;
-        osmItems.push({
-          id: `${el.type}_${el.id}`,
-          name: el.tags?.name,
-          lat,
-          lng,
-          charge: el.tags?.charge,
-        });
-      }
-
-      const merged = analyzeRouteTolls(route, osmItems);
-      if (tollCache.size >= MAX_TOLL_CACHE) {
-        const oldest = tollCache.keys().next().value;
-        if (oldest !== undefined) tollCache.delete(oldest);
-      }
-      tollCache.set(cacheKey, merged);
-      return merged;
-    } catch {
-      if (externalSignal?.aborted) return baseTolls;
-    } finally {
-      cleanup();
-    }
+  const osmItems: OsmTollElement[] = [];
+  for (const el of elements) {
+    const lat = el.type === 'node' ? el.lat : el.center?.lat;
+    const lng = el.type === 'node' ? el.lon : el.center?.lon;
+    if (lat === undefined || lng === undefined) continue;
+    osmItems.push({
+      id: `${el.type}_${el.id}`,
+      name: el.tags?.name,
+      lat,
+      lng,
+      charge: el.tags?.charge,
+    });
   }
 
-  return baseTolls;
+  const merged = analyzeRouteTolls(route, osmItems);
+  if (tollCache.size >= MAX_TOLL_CACHE) {
+    const oldest = tollCache.keys().next().value;
+    if (oldest !== undefined) tollCache.delete(oldest);
+  }
+  tollCache.set(bbox, osmItems);
+  return merged;
 }

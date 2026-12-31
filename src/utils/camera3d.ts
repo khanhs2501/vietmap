@@ -404,6 +404,11 @@ export function buildMapLibreStyle(
   };
 }
 
+export function mobileSheetPadding(viewportHeight: number): number {
+  const sheet = Math.min(0.65 * viewportHeight, Math.max(390, viewportHeight / 2));
+  return Math.round(Math.min(sheet + 36, viewportHeight - 155));
+}
+
 export function isWebGLSupported(): boolean {
   if (typeof window === 'undefined' || typeof document === 'undefined') return false;
   try {

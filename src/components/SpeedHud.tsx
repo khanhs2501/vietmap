@@ -52,7 +52,7 @@ function SpeedHud({
 }: SpeedHudProps) {
   const roundedSpeed = Math.max(0, Math.round(speedKmh));
   const limit = speedLimit?.limitKmh ?? null;
-  const isOverspeed = limit !== null && roundedSpeed > limit + 3;
+  const isOverspeed = speedLimit?.source === 'osm' && limit !== null && roundedSpeed > limit + 3;
   const lastAlertAtRef = useRef<number>(0);
 
   useEffect(() => {
@@ -75,7 +75,7 @@ function SpeedHud({
       {isOverspeed && (
         <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-rose-600 text-white text-[11px] font-bold shadow-lg self-start animate-bounce">
           <AlertTriangle className="w-3.5 h-3.5" />
-          <span>Vượt tốc độ cho phép!</span>
+          <span>Vượt mức ghi trên bản đồ</span>
         </div>
       )}
 
@@ -113,7 +113,7 @@ function SpeedHud({
           </div>
           {speedLimit && (
             <span
-              className={`mt-0.5 text-[9px] font-semibold uppercase tracking-tight leading-none ${
+              className={`mt-0.5 text-[11px] font-semibold uppercase tracking-tight leading-none ${
                 isOverspeed
                   ? 'text-rose-100'
                   : isDark
@@ -121,7 +121,7 @@ function SpeedHud({
                     : 'text-slate-500'
               }`}
             >
-              {speedLimit.source === 'osm' ? 'Biển báo' : 'Ước tính'}
+              {speedLimit.source === 'osm' ? 'OSM' : 'Ước tính'}
             </span>
           )}
         </div>

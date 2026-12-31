@@ -1,4 +1,4 @@
-import { CornerUpRight, Info, MapPin, X } from 'lucide-react';
+import { CornerUpRight, Info, MapPin, MoreVertical, X } from 'lucide-react';
 import type { Place } from '../types/map';
 import { formatCoords } from '../utils/formatters';
 
@@ -7,6 +7,7 @@ interface QuickInspectCardProps {
   loading: boolean;
   onDirectionsTo: (place: Place) => void;
   onViewDetail: (place: Place) => void;
+  onMore: (x: number, y: number) => void;
   onClose: () => void;
   isDark?: boolean;
 }
@@ -16,11 +17,14 @@ export default function QuickInspectCard({
   loading,
   onDirectionsTo,
   onViewDetail,
+  onMore,
   onClose,
   isDark = false,
 }: QuickInspectCardProps) {
   return (
     <div
+      aria-label="Vị trí đã ghim"
+      role="region"
       className={`fixed bottom-6 left-1/2 -translate-x-1/2 z-[1120] w-[calc(100vw-2rem)] max-w-sm rounded-2xl border shadow-2xl backdrop-blur-md p-3 animate-slide-down ${
         isDark
           ? 'bg-slate-900/95 border-slate-700/80 text-slate-100'
@@ -67,7 +71,7 @@ export default function QuickInspectCard({
         <button
           type="button"
           onClick={() => onDirectionsTo(place)}
-          className="flex-1 flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors cursor-pointer"
+          className="flex-1 flex items-center justify-center gap-1.5 min-h-10 px-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors cursor-pointer"
         >
           <CornerUpRight className="w-3.5 h-3.5" />
           Chỉ đường
@@ -75,7 +79,7 @@ export default function QuickInspectCard({
         <button
           type="button"
           onClick={() => onViewDetail(place)}
-          className={`flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-xl border text-xs font-semibold transition-colors cursor-pointer ${
+          className={`flex items-center justify-center gap-1.5 min-h-10 px-2 rounded-xl border text-xs font-semibold transition-colors cursor-pointer ${
             isDark
               ? 'border-slate-700 text-slate-200 hover:bg-slate-800'
               : 'border-slate-200 text-slate-700 hover:bg-slate-50'
@@ -83,6 +87,18 @@ export default function QuickInspectCard({
         >
           <Info className="w-3.5 h-3.5" />
           Chi tiết
+        </button>
+        <button
+          type="button"
+          aria-label="Thao tác với vị trí đã ghim"
+          aria-haspopup="menu"
+          onClick={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            onMore(rect.right - 252, rect.top - 280);
+          }}
+          className="grid size-10 place-items-center rounded-xl border border-slate-400/35"
+        >
+          <MoreVertical size={18} />
         </button>
       </div>
     </div>

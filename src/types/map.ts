@@ -69,6 +69,8 @@ export interface RouteStep {
   roundaboutExit?: number;
   turnAngle?: number;
   bearingAfter?: number;
+  sign?: string;
+  laneHint?: string;
 }
 
 export interface RouteOption {
@@ -82,6 +84,15 @@ export interface RouteOption {
   avoidsHighway?: boolean;
   hasFerry?: boolean;
   hasToll?: boolean;
+  provider?: 'Valhalla' | 'OSRM';
+}
+
+export interface DeviationEntry {
+  time: number;
+  mode: TravelMode;
+  provider?: 'Valhalla' | 'OSRM';
+  distanceMeters: number;
+  accuracyMeters: number | null;
 }
 
 export interface ContextMenuState {

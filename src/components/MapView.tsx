@@ -50,7 +50,10 @@ import {
   formatDuration,
   getWaypointLabel,
 } from '../utils/formatters';
-import { resolveNavigationZoom } from '../utils/camera3d';
+import { mobileSheetPadding, resolveNavigationZoom } from '../utils/camera3d';
+import { attachMapLongPress } from '../utils/mapLongPress';
+import { useMapLoad } from '../hooks/useMapLoad';
+import MapLoadOverlay from './MapLoadOverlay';
 
 export interface FlyTarget {
   lat: number;
@@ -95,7 +98,7 @@ interface MapViewProps {
   mapPickTarget: MapPickTarget;
   onMapMoveEnd: (center: LatLng, zoom: number, bounds: MapBounds) => void;
   onContextMenu: (menu: ContextMenuState) => void;
-  onMapClick: (latlng: LatLng) => void;
+  onMapClick: (latlng: LatLng, source?: 'click' | 'hold') => void;
   onSelectRoute: (index: number) => void;
   onSelectCategoryPlace: (place: Place) => void;
   onDragWaypoint: (waypointId: string, latlng: LatLng) => void;
@@ -170,7 +173,7 @@ function MapController({
   liveFix: LiveGpsFix | null;
   onMapMoveEnd: (center: LatLng, zoom: number, bounds: MapBounds) => void;
   onContextMenu: (menu: ContextMenuState) => void;
-  onMapClick: (latlng: LatLng) => void;
+  onMapClick: (latlng: LatLng, source?: 'click' | 'hold') => void;
   onUserManualPan: () => void;
   onCursorMove: (coords: LatLng | null) => void;
   mapInstanceRef: React.MutableRefObject<L.Map | null>;
@@ -223,7 +226,11 @@ function MapController({
   useEffect(() => {
     if (!flyTarget) return;
     zoomHoldRef.current.programmatic = true;
-    map.flyTo([flyTarget.lat, flyTarget.lng], flyTarget.zoom, {
+    const pt = map.project([flyTarget.lat, flyTarget.lng], flyTarget.zoom);
+    if (window.innerWidth < 768 && sidebarOpen) {
+      pt.y += (mobileSheetPadding(window.innerHeight) - 156) / 2;
+    }
+    map.flyTo(map.unproject(pt, flyTarget.zoom), flyTarget.zoom, {
       duration: 0.9,
       easeLinearity: 0.25,
     });
@@ -238,7 +245,7 @@ function MapController({
     zoomHoldRef.current.programmatic = true;
     map.fitBounds(fitBoundsTarget.bounds, {
       paddingTopLeft: isDesktop && sidebarOpen ? [430, 84] : [36, 92],
-      paddingBottomRight: isDesktop ? [76, 72] : [36, 260],
+      paddingBottomRight: isDesktop ? [76, 72] : [36, mobileSheetPadding(window.innerHeight)],
       maxZoom: 16,
       animate: true,
     });
@@ -269,7 +276,7 @@ function MapController({
     );
   };
 
-  // Continuous auto-follow camera during live navigation (honors 30s user zoom hold)
+  // Continuous auto-follow camera during live navigation (preserves permanent user zoom)
   useEffect(() => {
     if (navigationMode === 'off' || !autoFollow || !liveFix) return;
     const resolved = resolveNavigationZoom(
@@ -327,73 +334,12 @@ function MapController({
     },
   });
 
-  // Mobile long-press handler (550ms touch hold without movement/pinch)
   useEffect(() => {
-    const container = map.getContainer();
-    let pressTimer: number | null = null;
-    let startX = 0;
-    let startY = 0;
-
-    const clearTimer = () => {
-      if (pressTimer !== null) {
-        window.clearTimeout(pressTimer);
-        pressTimer = null;
-      }
-    };
-
-    const onTouchStart = (ev: TouchEvent) => {
-      if (ev.touches.length !== 1) {
-        clearTimer();
-        return;
-      }
-      const touch = ev.touches[0];
-      startX = touch.clientX;
-      startY = touch.clientY;
-      clearTimer();
-
-      pressTimer = window.setTimeout(() => {
-        const rect = container.getBoundingClientRect();
-        const containerPoint: L.PointExpression = [startX - rect.left, startY - rect.top];
-        const latlng = map.containerPointToLatLng(containerPoint);
-        onContextMenu({
-          x: startX,
-          y: startY,
-          latlng: { lat: latlng.lat, lng: latlng.lng },
-        });
-        pressTimer = null;
-      }, 550);
-    };
-
-    const onTouchMove = (ev: TouchEvent) => {
-      if (ev.touches.length !== 1 || pressTimer === null) {
-        clearTimer();
-        return;
-      }
-      const touch = ev.touches[0];
-      const dx = touch.clientX - startX;
-      const dy = touch.clientY - startY;
-      if (dx * dx + dy * dy > 64) {
-        clearTimer();
-      }
-    };
-
-    container.addEventListener('touchstart', onTouchStart, { passive: true });
-    container.addEventListener('touchmove', onTouchMove, { passive: true });
-    container.addEventListener('touchend', clearTimer);
-    container.addEventListener('touchcancel', clearTimer);
-    map.on('dragstart', clearTimer);
-    map.on('zoomstart', clearTimer);
-
-    return () => {
-      clearTimer();
-      container.removeEventListener('touchstart', onTouchStart);
-      container.removeEventListener('touchmove', onTouchMove);
-      container.removeEventListener('touchend', clearTimer);
-      container.removeEventListener('touchcancel', clearTimer);
-      map.off('dragstart', clearTimer);
-      map.off('zoomstart', clearTimer);
-    };
-  }, [map, onContextMenu]);
+    return attachMapLongPress(map.getContainer(), (x, y) => {
+      const latlng = map.containerPointToLatLng([x, y]).wrap();
+      onMapClick({ lat: latlng.lat, lng: latlng.lng }, 'hold');
+    });
+  }, [map, onMapClick]);
 
   return null;
 }
@@ -447,6 +393,7 @@ function MapView({
   }>({ userZoom: null, holdUntil: 0, programmatic: false, timer: null });
   const [cursorCoords, setCursorCoords] = useState<LatLng | null>(null);
   const isDark = activeLayer === 'dark';
+  const mapLoad = useMapLoad(activeLayer);
   const isNavigating = navigationMode !== 'off';
 
   const placeIcon = useMemo(() => createPlaceMarkerIcon(), []);
@@ -485,9 +432,11 @@ function MapView({
       className={`relative w-full h-full ${mapPickTarget || measureActive ? 'cursor-crosshair' : ''}`}
       data-map-theme={isDark ? 'dark' : 'light'}
     >
+      <MapLoadOverlay state={mapLoad} />
       <MapContainer
         center={[initialCenter.lat, initialCenter.lng]}
         zoom={initialZoom}
+        tapHold={false}
         zoomControl={false}
         attributionControl={false}
         zoomSnap={0.5}
@@ -496,7 +445,8 @@ function MapView({
         className="w-full h-full z-0"
       >
         <TileLayer
-          key={activeLayer}
+          key={`${activeLayer}-${mapLoad.attempt}`}
+          eventHandlers={{ tileload: mapLoad.ready, tileerror: mapLoad.failed }}
           url={tile.url}
           attribution={tile.attribution}
           {...(tile.subdomains ? { subdomains: tile.subdomains } : {})}
@@ -946,7 +896,7 @@ function MapView({
 
       {/* Bottom-right floating controls: Speedometer toggle, Locate Me, Zoom +/- */}
       <div
-        className={`fixed right-4 z-[1040] flex flex-col gap-2 transition-all ${
+        className={`map-controls fixed right-3 md:right-4 z-[1040] flex flex-col gap-2 transition-all ${
           isNavigating ? 'bottom-24' : 'bottom-16'
         }`}
       >
